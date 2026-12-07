@@ -1,0 +1,63 @@
+plugins {
+    id "com.android.application"
+    id "org.jetbrains.kotlin.plugin.compose"
+}
+
+android {
+    namespace "io.github.falkloewert.agentadb"
+    compileSdk 37
+
+    defaultConfig {
+        applicationId "io.github.falkloewert.agentadb"
+        minSdk 30
+        targetSdk 36
+        versionCode 1
+        versionName "0.1.0"
+    }
+    signingConfigs {
+        // Fester Debug-Schlüssel (nur in der Entwicklung vorhanden), damit `adb install -r` jede neue Testversion über die alte legt.
+        // Fehlt die Datei (öffentlicher Stand), nimmt Gradle den Standard-Debug-Schlüssel des Rechners.
+        if (file("../debug.p12").exists()) {
+            debug {
+                storeFile file("../debug.p12")
+                storeType "pkcs12"
+                storePassword "android"
+                keyAlias "debug"
+                keyPassword "android"
+            }
+        }
+        // Veröffentlichte APK: Schlüssel und Passwort nur aus der Umgebung (release.sh), nie im Repo
+        if (System.getenv("SIGN_STORE")) {
+            veroeffentlicht {
+                storeFile file(System.getenv("SIGN_STORE"))
+                storeType "pkcs12"
+                storePassword System.getenv("SIGN_PASS")
+                keyAlias "agent-adb"
+                keyPassword System.getenv("SIGN_PASS")
+            }
+        }
+    }
+    buildTypes {
+        // Release statt debuggable: debuggable ließ die erste Compose-Zeichnung der Blase im kalten Prozess
+        // ~300 ms hängen (30 übersprungene Frames zu Beginn des Countdowns)
+        release {
+            signingConfig System.getenv("SIGN_STORE") ? signingConfigs.veroeffentlicht : signingConfigs.debug
+            minifyEnabled true
+            proguardFiles getDefaultProguardFile("proguard-android-optimize.txt")
+        }
+    }
+    buildFeatures {
+        compose true
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    // Material 3 1.5 hat die Expressive-Bausteine (Segmentknöpfe, Regler, Formen) wie in sameerasw/essentials
+    implementation platform("androidx.compose:compose-bom:2026.09.00")
+    implementation "androidx.compose.material3:material3:1.5.0"
+    implementation "androidx.activity:activity-compose:1.12.4"
+}

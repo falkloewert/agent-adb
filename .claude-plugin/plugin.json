@@ -1,0 +1,19 @@
+{
+  "name": "agent-adb",
+  "version": "0.1.0",
+  "description": "Let Claude Code drive your Android phone over adb, visibly: a glowing screen edge and a floating bubble show when the agent reads or works, you can pause or stop it with one tap, and it asks you on the phone when it needs you.",
+  "author": {
+    "name": "Falk Löwert",
+    "url": "https://github.com/falkloewert"
+  },
+  "homepage": "https://github.com/falkloewert/agent-adb",
+  "repository": "https://github.com/falkloewert/agent-adb",
+  "license": "MIT",
+  "keywords": [
+    "android",
+    "adb",
+    "phone",
+    "automation",
+    "overlay"
+  ]
+}

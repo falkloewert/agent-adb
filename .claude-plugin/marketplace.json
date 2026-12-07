@@ -1,0 +1,16 @@
+{
+  "name": "agent-adb",
+  "description": "Marketplace for the agent-adb plugin: drive an Android phone over adb with visible feedback on the phone.",
+  "owner": {
+    "name": "falkloewert",
+    "url": "https://github.com/falkloewert"
+  },
+  "plugins": [
+    {
+      "name": "agent-adb",
+      "source": "./",
+      "description": "Drive your Android phone over adb, visibly: screen edge, floating bubble, pause and ask on the phone.",
+      "category": "productivity"
+    }
+  ]
+}

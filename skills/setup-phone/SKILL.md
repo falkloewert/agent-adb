@@ -1,0 +1,86 @@
+---
+name: setup-phone
+description: >-
+  First-time setup of an Android phone or tablet for the control-phone skill: the user only enables developer options and USB debugging, the agent installs the Agent ADB app over USB, grants its permissions, tests the screen edge and switches adb to wireless. Triggers are "set up my phone", "connect my phone", "install agent-adb", "setup-phone", or the control-phone skill finds no device.
+---
+
+# Setting up a phone for agent-adb
+
+Already set up and the phone is only not reachable (for example after a restart)? Skip to step 6. Package name of the app: `io.github.falkloewert.agentadb`. Explain each step on the phone in plain words: the user may never have seen developer options.
+
+## Before you start: tell the user what adb means
+
+Read this to the user and get a yes before step 1:
+- adb is full access: whoever holds an authorized key can read and control everything on the phone, including screen content and files. Only authorize computers you trust.
+- Wireless adb listens on the network. Do not use it on public Wi-Fi; prefer a private network or a VPN like [Tailscale](https://tailscale.com) between computer and phone.
+- To cut access later: Settings, Developer options, "Revoke USB debugging authorizations", then turn developer options off.
+- Some banking and payment apps refuse to run while developer options are on.
+- The app itself has no internet permission. It only draws the edge and bubble, plays announcements and shows notifications.
+
+## 1. The user enables USB debugging
+
+1. Settings, About phone, tap "Build number" seven times (on some brands it is under Software information). Enter the PIN if asked.
+2. Settings, System, Developer options: turn on "USB debugging".
+3. Connect the phone by USB to the computer the agent runs on. On the phone, confirm "Allow USB debugging?" and tick "Always allow from this computer".
+
+Check: `adb devices` lists the phone as `device`. `unauthorized`: the prompt on the phone was not confirmed, unplug and plug in again. Nothing listed: try another cable (charge-only cables have no data lines). Requirements on the computer: `adb` (Android platform-tools) and `python3`. Linux shows `no permissions`: the user's account needs udev rules for Android devices (Debian/Ubuntu: `sudo apt install android-sdk-platform-tools-common`, then plug in again). Xiaomi/HyperOS: also turn on "Install via USB" and "USB debugging (Security settings)" in developer options, otherwise `adb install` and taps fail.
+
+## 2. Install the app
+
+```
+apk=$(mktemp -d)/agent-adb.apk
+curl -fLo "$apk" https://github.com/falkloewert/agent-adb/releases/latest/download/agent-adb.apk
+adb install -r "$apk"
+```
+
+The download fails: show the user the [releases page](https://github.com/falkloewert/agent-adb/releases). The release notes name the signing certificate's SHA-256.
+
+## 3. Grant permissions
+
+```
+adb shell appops set io.github.falkloewert.agentadb SYSTEM_ALERT_WINDOW allow
+adb shell pm grant io.github.falkloewert.agentadb android.permission.POST_NOTIFICATIONS
+```
+
+Both lines only allow what the app needs: drawing over other apps (edge and bubble) and notifications (questions, "done"). The second line is for Android 13 and newer; on Android 11 and 12 notifications are allowed by default and `pm grant` fails, skip it there (`adb shell getprop ro.build.version.sdk` below 33). Without notifications only the notification is missing, the bubble still works.
+
+## 4. Test the edge
+
+The user unlocks the phone first: overlays are invisible on the lock screen.
+
+```
+adb shell am start-foreground-service -n io.github.falkloewert.agentadb/.RandDienst --es zustand arbeitet
+shot=$(mktemp -d)/edge.png; adb exec-out screencap -p > "$shot"
+adb shell am start-foreground-service -n io.github.falkloewert.agentadb/.RandDienst --es zustand aus
+```
+
+Look at the screenshot: a blue edge must be visible. Ask the user whether they see it too. Alternatively the user opens the app "Agent ADB" and taps one of the buttons under "Test edge".
+
+## 5. Language
+
+Create `~/.config/agent-adb/config.env` with mode 600 only if it does not exist yet (`mkdir -p ~/.config/agent-adb; [ -e ~/.config/agent-adb/config.env ] || install -m 600 /dev/null ~/.config/agent-adb/config.env`; never overwrite it, it may hold other settings) and set the line `LANGUAGE=de` if the phone language is German (`adb shell getprop persist.sys.locale` starts with `de`; empty on some phones, then `adb shell getprop ro.product.locale`), otherwise `LANGUAGE=en`. The app follows the phone language by itself; `LANGUAGE` sets the language of notifications and announcements, so both match.
+
+## 6. Switch to wireless (optional)
+
+Without this step everything works over USB as long as the cable is plugged in, no `DEVICE` needed. For wireless, over USB, while the phone is in the same network as the computer:
+
+```
+adb shell ip -f inet addr show wlan0     # phone IP after "inet"
+adb tcpip 5555
+adb connect <phone-ip>:5555
+```
+
+Unplug USB, then check `adb devices` again. Add the device to `~/.config/agent-adb/config.env`:
+
+```
+DEVICE=<phone-ip>:5555
+```
+
+Limits:
+- `adb tcpip 5555` is lost when the phone restarts. Then either USB again (`adb tcpip 5555`) or the user turns on "Wireless debugging" in developer options and pairs with "Pair device with pairing code" (`adb pair <ip>:<pair-port> <code>`, then `adb connect <ip>:<port>` with the port shown under "Wireless debugging"). Pairing needs the user once; afterwards the computer stays trusted. The port of "Wireless debugging" changes after every restart: update `DEVICE` in `config.env`.
+- Unverified: whether "Wireless debugging" (Android 11+) can be switched on over USB without the pairing step. Do not promise it; if you try, tell the user it is an experiment.
+- The phone IP changes between networks. With Tailscale on both devices use the phone's Tailscale IP instead; then adb also works over mobile data.
+
+## 7. Done
+
+Run a short session from skill control-phone: `agent-adb start "Testing the setup"`, `agent-adb adb shell input keyevent KEYCODE_WAKEUP`, `agent-adb end`. The user should see the grey bubble, the countdown, the blue edge and finally "done".
