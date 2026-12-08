@@ -36,7 +36,7 @@ import java.io.File;
  *  halt: der Nutzer hat das Handy (Blase, Knopf „Ich brauch das Handy“ oder Anruf), der Agent wartet.
  *  --es fid <id> (mit zustand): Frage-ID von agent-adb start, zeigt die Blase (Blase.java) bis fertig/aus.
  *  --ez lebt true (ohne zustand): Lebenszeichen, setzt die Uhr zurück, aus leerlauf/haengt wird wieder arbeitet.
- *  --es frage <text> (mit zustand frage): Frage als Sprechblase an der Blase (Knöpfe Erledigt, Brauch Handy, Abbrechen).
+ *  --es frage <text> (mit zustand frage): Frage als Sprechblase an der Blase (Knöpfe Weiter, Brauch Handy, Abbrechen).
  *  --ez blitz true: einmal weißes Aufblitzen über den ganzen Bildschirm (nach einem Screenshot).
  *  Optional --es ansage <datei> (ohne zustand: Rand bleibt, wie er ist): spielt Android/data/io.github.falkloewert.agentadb/files/<datei> ab (per adb push abgelegt),
  *  Ob und wie laut, stellt der Nutzer in der App ein (Einstellungen: stimme, lautstaerke 0-100, Standard an und 80). */
@@ -52,6 +52,7 @@ public class RandDienst extends Service {
     private boolean endet; // Dienst soll enden, sobald die Ansage fertig ist
     private static final long PAUSE = 20_000, HAENGT = 300_000;
     private String zustand;
+    private long lebtSeit; // letztes Lebenszeichen (uptime), für Hängt nach „Weiter“ zurück in den Leerlauf
     /** Zustand des laufenden Rands für die Oberfläche, null = kein Rand. */
     static volatile String aktuell;
     /** Rand kommt vom Knopf „Rand testen“ der App (--ez test true): endet nach 3 s, jeder echte Zustand löst ihn ab. */
@@ -119,6 +120,7 @@ public class RandDienst extends Service {
         blase.wer = intent.getStringExtra("agent"); // Pause-Karte: wer arbeitet (agent-adb agent())
         blase.zweck = intent.getStringExtra("zweck");
         blase.link = intent.getStringExtra("link");
+        blase.setWartet(z.equals("halt")); // halt kommt von hier nur, wenn agent-adb im Halt einen Befehl versucht hat
         sprichtBlase(); // Ansage kam vor der Blase
         zeige(z);
         if (testlauf) handler.postDelayed(() -> { randWeg(); beenden(); }, 3000);
@@ -139,10 +141,12 @@ public class RandDienst extends Service {
         handler.removeCallbacks(zuHaengt);
         zeige(z);
         if (z.equals("arbeitet")) wach();
+        if (z.equals("leerlauf")) handler.postDelayed(zuHaengt, Math.max(0, HAENGT - (SystemClock.uptimeMillis() - lebtSeit)));
     }
 
     /** Uhr bis leerlauf und haengt neu starten. */
     private void wach() {
+        lebtSeit = SystemClock.uptimeMillis();
         handler.removeCallbacks(zurPause);
         handler.removeCallbacks(zuHaengt);
         handler.postDelayed(zurPause, PAUSE);

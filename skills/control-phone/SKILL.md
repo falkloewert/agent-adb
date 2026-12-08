@@ -32,7 +32,7 @@ Set a Bash timeout of at least 300000 ms on adb commands that change something (
 
 ### Ask the user on the phone
 
-`agent-adb ask "Please unlock the banking app."` shows the question at the bubble with buttons "Done", "Need phone", "Cancel" and waits: exit 0 done (typed text appears on stderr as an instruction from the user), 3 cancelled, 1 no answer after 8.5 min, 4 the user tapped "Need phone" (continue with `agent-adb wait` as for exit 4 above) or another session holds the phone (stderr says so: ask the user). Lines starting with `app slow:` on stderr are timing diagnostics for the app, ignore them. Keep questions short and phrased as a request. `agent-adb say "…"` only speaks (needs a voice, see below), e.g. "I asked you something in the chat."
+`agent-adb ask "Please unlock the banking app."` shows the question at the bubble with buttons "Continue", "Need phone", "Cancel" and waits: exit 0 continue (typed text appears on stderr as an instruction from the user), 3 cancelled, 1 no answer after 8.5 min, 4 the user tapped "Need phone" (continue with `agent-adb wait` as for exit 4 above) or another session holds the phone (stderr says so: ask the user). Lines starting with `app slow:` on stderr are timing diagnostics for the app, ignore them. Keep questions short and phrased as a request. `agent-adb say "…"` only speaks (needs a voice, see below), e.g. "I asked you something in the chat."
 
 ### Bubble and edge
 

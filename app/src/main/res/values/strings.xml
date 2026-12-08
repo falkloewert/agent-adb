@@ -35,12 +35,15 @@
     <string name="answer_hint">Answer (optional)</string>
     <string name="cancel">Cancel</string>
     <string name="need_phone">Need phone</string>
-    <string name="done">Done</string>
     <string name="send">Send</string>
     <string name="paused_title">Agent paused</string>
     <string name="pause_reason_call">"Because of the call. "</string>
     <string name="pause_reason_screen">"Screen was off. "</string>
-    <string name="pause_explain">It only continues when you tap “Continue”.</string>
+    <string name="pause_explain">On the phone it only continues when you tap “Continue”.</string>
+    <string name="pause_agent_waits">"The agent is waiting for you. "</string>
+    <string name="pause_agent_next">"The agent stops at its next step on the phone. "</string>
+    <string name="pause_agent_elsewhere">"The agent is working on the computer right now and does not need the phone. "</string>
+    <string name="pause_agent_hung">"No command to the phone for over 5 minutes: the agent is busy on the computer or stuck. "</string>
     <string name="instruction_hint">Instruction (optional)</string>
     <string name="continue_">Continue</string>
     <string name="channel_edge">Agent edge</string>

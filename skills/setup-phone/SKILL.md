@@ -77,9 +77,28 @@ DEVICE=<phone-ip>:5555
 ```
 
 Limits:
-- `adb tcpip 5555` is lost when the phone restarts. Then either USB again (`adb tcpip 5555`) or the user turns on "Wireless debugging" in developer options and pairs with "Pair device with pairing code" (`adb pair <ip>:<pair-port> <code>`, then `adb connect <ip>:<port>` with the port shown under "Wireless debugging"). Pairing needs the user once; afterwards the computer stays trusted. The port of "Wireless debugging" changes after every restart: update `DEVICE` in `config.env`.
+- `adb tcpip 5555` is lost when the phone restarts, see "After a phone restart" below.
 - Unverified: whether "Wireless debugging" (Android 11+) can be switched on over USB without the pairing step. Do not promise it; if you try, tell the user it is an experiment.
 - The phone IP changes between networks. With Tailscale on both devices use the phone's Tailscale IP instead; then adb also works over mobile data.
+
+### Keep "Wireless debugging" off, and why you still need it once
+
+Tell the user this before they start, in plain words:
+
+- `adb tcpip 5555` does not need the "Wireless debugging" switch. Port 5555 keeps working with the switch off (checked on a Pixel with Android 17 and a Xiaomi tablet with HyperOS 3; other phones may differ, test it).
+- With the switch on, Android asks "Allow wireless debugging on this network?" in every new Wi-Fi and turns it off again whenever the network changes. That is annoying in town and opens one more door. So leave it off in daily use.
+- The catch: a restart closes port 5555, and only a computer that is already connected can open it again. After a restart "Wireless debugging" is the one door that opens it again. The agent cannot do that step alone, the user has to.
+
+Set this up once, ahead of time (the agent cannot do it, Android blocks adding Quick Settings tiles over adb):
+1. Settings, Developer options, "Quick settings developer tiles", turn on "Wireless debugging". Then edit the Quick Settings panel and drag the new tile in.
+2. Make sure the computer is paired once with "Pair device with pairing code" (`adb pair <ip>:<pair-port> <code>`). Without pairing, only the USB route below works.
+
+After a phone restart (the phone must be on Wi-Fi; Wireless debugging does not open a port on mobile data only):
+1. The user taps the "Wireless debugging" tile. In an unknown Wi-Fi Android asks once whether to allow it: "Allow", leave "always allow" off. It may ask more than once in a row.
+2. The agent reads the port under Developer options, "Wireless debugging" (it changes every time) or with `adb mdns services`, then runs `adb connect <ip>:<port>`, `adb tcpip 5555`, `adb connect <ip>:5555`.
+3. Turn the switch off again (tile, or `adb shell settings put global adb_wifi_enabled 0`). Port 5555 stays.
+
+Never re-pair a phone that only lost its connection. No Wi-Fi and no pairing: plug in USB and run `adb tcpip 5555`.
 
 ## 7. Done
 

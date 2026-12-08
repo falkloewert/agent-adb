@@ -122,7 +122,7 @@ import kotlin.math.hypot
  *  Finger des Nutzers anderswo (ACTION_OUTSIDE mit echter Geräte-ID; der Druck
  *  kommt bei fremden Fenstern als 0): Zeit nach files/finger, die adb-Hülle wartet bis 5 s danach und lässt den Agenten
  *  den Bildschirm prüfen. Die Blase zeigt 2 s ein Tipp-Zeichen, dann 3…1.
- *  Frage (agent-adb ask, Text per --es frage): Sprechblase mit Erledigt, Brauch Handy, Abbrechen. Während einer
+ *  Frage (agent-adb ask, Text per --es frage): Sprechblase mit Weiter, Brauch Handy, Abbrechen. Während einer
  *  Ansage wächst der Keks mit der Lautstärke (das Zeichen nicht) (Pegel aus der WAV-Datei, RandDienst.pegel).
  *  Fokus (Tastatur) nur, solange der Nutzer ins Textfeld tippt: sonst kämen Zurück-Taste und Eingaben der App darunter nicht an. */
 class Blase(private val c: Context, private val melden: Consumer<String>) : LifecycleOwner, SavedStateRegistryOwner {
@@ -148,7 +148,9 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
     @JvmField var link: String? = null // T3-Chat des Agenten (https://app.t3.codes/threads/…), sonst null
     private var frageText by mutableStateOf<String?>(null)
     private val halt get() = zustand == "halt"
-    private var vorHalt = "arbeitet" // Zustand, in den „Weiter“ zurückführt
+    private var vorHalt by mutableStateOf("arbeitet") // Zustand, in den „Weiter“ zurückführt, und was die Pause-Karte sagt
+    /** agent-adb hat im Halt einen Befehl versucht und meldet halt (RandDienst): der Agent wartet wirklich. */
+    var wartet by mutableStateOf(false)
     private var gross by mutableStateOf(false) // Fenster bildschirmfüllend: aufgeklappt oder Zuklappen läuft noch
     private var anweisung by mutableStateOf("") // überlebt Einklappen durch Tippen daneben
 
@@ -203,8 +205,9 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
     /** Zustand vom RandDienst (liest, arbeitet, gleich, frage, leerlauf, haengt, halt). */
     fun zeige(z: String) {
         if (z == "gleich" && zustand != "gleich") gleichSeit = SystemClock.elapsedRealtime()
-        if (z != "halt") grund = null
-        if (z == "halt" && !halt) vorHalt = if (zustand == "liest") "liest" else "arbeitet"
+        if (z != "halt") { grund = null; wartet = false }
+        // leerlauf/haengt: der Agent arbeitet ohne Handy, „Weiter“ darf ihn nicht als arbeitend zeigen
+        if (z == "halt" && !halt) vorHalt = if (zustand.matches(Regex("liest|leerlauf|haengt"))) zustand else "arbeitet"
         if (z == "halt" && !halt) offen = grund == null // Anruf: eingeklappt, sonst verdeckt das Feld den Anruf
         if (z == "frage") { frageText = frage; offen = frage != null }
         else {
@@ -294,7 +297,8 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
     private fun weiter(): Boolean {
         if (!schreibe("antwort", "$fid:weiter")) return false
         fokus(false)
-        melden.accept(vorHalt) // aus dem Lesen angehalten: zurück aufs Auge, sonst meldet der Rand bald Leerlauf
+        // Zurück, wo er vor dem Halt war (Auge, Leerlauf, Hängt). Hat er inzwischen gewartet, macht er jetzt am Handy weiter.
+        melden.accept(if (wartet && vorHalt != "liest") "arbeitet" else vorHalt)
         return true
     }
 
@@ -498,7 +502,7 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = s.error)) { Text(stringResource(R.string.cancel), maxLines = 1) }
                     OutlinedButton(onClick = { antwort("pause", "halt") }, Modifier.weight(1f), contentPadding = rand) { Text(stringResource(R.string.need_phone), maxLines = 1) }
                     Button(onClick = { antwort("ok", "arbeitet") }, Modifier.weight(1f), contentPadding = rand) {
-                        Text(stringResource(if (anweisung.isBlank()) R.string.done else R.string.send), maxLines = 1)
+                        Text(stringResource(if (anweisung.isBlank()) R.string.continue_ else R.string.send), maxLines = 1)
                     }
                 }
             }
@@ -575,7 +579,14 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
                         if (!zweck.isNullOrBlank()) Text(zweck!!, style = MaterialTheme.typography.bodyMedium, color = s.onSurfaceVariant)
                     }
                 }
-                Text((when (grund) { "Anruf" -> stringResource(R.string.pause_reason_call); null -> ""; else -> stringResource(R.string.pause_reason_screen) }) + stringResource(R.string.pause_explain),
+                val lage = when { // was der Agent gerade tut, sieht man nur hier: in der Blase bleibt Halt Halt
+                    wartet -> R.string.pause_agent_waits
+                    vorHalt == "leerlauf" -> R.string.pause_agent_elsewhere
+                    vorHalt == "haengt" -> R.string.pause_agent_hung
+                    else -> R.string.pause_agent_next
+                }
+                Text((when (grund) { "Anruf" -> stringResource(R.string.pause_reason_call); null -> ""; else -> stringResource(R.string.pause_reason_screen) }) +
+                    stringResource(lage) + stringResource(R.string.pause_explain),
                     style = MaterialTheme.typography.bodyMedium, color = s.onSurfaceVariant)
                 Eingabe(stringResource(R.string.instruction_hint), fokusAnfrage)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

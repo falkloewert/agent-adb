@@ -47,6 +47,8 @@ The release APK is built from `app/`. To build it yourself you need JDK 17, the 
 
 adb is full access to the phone. Only authorize computers you trust, keep wireless adb off public Wi-Fi (a private network or a VPN such as Tailscale is safer), and revoke USB debugging authorizations in developer options when you stop using it. Some banking apps refuse to run while developer options are on.
 
+Tip for wireless use: leave "Wireless debugging" off day to day (Android asks about it in every new Wi-Fi) and let `adb tcpip 5555` carry the connection. After a phone restart you tap the developer tile "Wireless debugging" once so the agent can reopen port 5555; the steps are in the [setup-phone skill](skills/setup-phone/SKILL.md).
+
 ## Credits
 
 The app's look (bubble, permission tiles, card groups) follows [Essentials](https://github.com/sameerasw/essentials) by Sameera Sandakelum (MIT).

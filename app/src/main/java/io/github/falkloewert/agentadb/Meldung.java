@@ -11,7 +11,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 /** Meldung wie per ntfy, nur ohne Internet. Start: am broadcast -f 0x20 -n io.github.falkloewert.agentadb/.Meldung --es meldung '<json>'
- *  json: {"titel", "text", "prio" (5 dringend, sonst normal), "knoepfe": [["Erledigt", "123:ok"], …],
+ *  json: {"titel", "text", "prio" (5 dringend, sonst normal), "knoepfe": [["Weiter", "123:ok"], …],
  *  "uhr": ms (Zeitanzeige), "rueckwaerts": true (Uhr zählt bis uhr herunter, sonst seit uhr hoch)}. Ohne Titel: Meldung weg.
  *  Jede Meldung ersetzt die vorige und klingelt. Knöpfe schreiben ihre Antwort nach files/antwort (Antwort.java).
  *  Ergebnis 1: Meldung ist sichtbar, 0: nicht (Benachrichtigungen aus, Kanal stumm, kaputtes JSON). */

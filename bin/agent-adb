@@ -461,7 +461,7 @@ def frage(text):
     # Overlays sieht man auf dem Sperrbildschirm nicht, dort weckt sie laut (Prio 5)
     meldung(5 if zu else 3, T("✋ Agent braucht dich", "✋ Agent needs you"),
             text + time.strftime(T(" Antworte bis %H:%M.", " Answer by %H:%M."), time.localtime(bis)),
-            [knopf(T("Erledigt", "Done"), fid + ":ok"), knopf(T("Brauch Handy", "Need phone"), fid + ":pause"),
+            [knopf(T("Weiter", "Continue"), fid + ":ok"), knopf(T("Brauch Handy", "Need phone"), fid + ":pause"),
              knopf(T("Abbrechen", "Cancel"), fid + ":stop")])
     adb("input", "keyevent", "KEYCODE_WAKEUP")
     ereignis("frage")
