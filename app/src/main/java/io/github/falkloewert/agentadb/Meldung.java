@@ -12,7 +12,8 @@ import org.json.JSONObject;
 
 /** Meldung wie per ntfy, nur ohne Internet. Start: am broadcast -f 0x20 -n io.github.falkloewert.agentadb/.Meldung --es meldung '<json>'
  *  json: {"titel", "text", "prio" (5 dringend, sonst normal), "knoepfe": [["Weiter", "123:ok"], …],
- *  "uhr": ms (Zeitanzeige), "rueckwaerts": true (Uhr zählt bis uhr herunter, sonst seit uhr hoch)}. Ohne Titel: Meldung weg.
+ *  "uhr": ms (Zeitanzeige), "rueckwaerts": true (Uhr zählt bis uhr herunter, sonst seit uhr hoch),
+ *  "halt": true (entfällt, solange die Blase im Halt steht, sie meldet dann selbst)}. Ohne Titel: Meldung weg.
  *  Jede Meldung ersetzt die vorige und klingelt. Knöpfe schreiben ihre Antwort nach files/antwort (Antwort.java).
  *  Ergebnis 1: Meldung ist sichtbar, 0: nicht (Benachrichtigungen aus, Kanal stumm, kaputtes JSON). */
 public class Meldung extends BroadcastReceiver {
@@ -25,14 +26,69 @@ public class Meldung extends BroadcastReceiver {
         RandDienst.log("meldung ergebnis=" + getResultCode() + " dauer=" + (android.os.SystemClock.uptimeMillis() - t0) + "ms");
     }
 
+    static final int NACHFUEHREN = 0, LEISE = 1, LAUT = 2;
+
+    /** Meldung „Agent pausiert · noch n min“ der Blase, mit Fortsetzen und Agent stoppen. LAUT: neu, klappt oben auf
+     *  (Kanal ohne Ton), LEISE: neu, nur in die Leiste (Anruf), NACHFUEHREN: nur, solange sie noch steht (weggewischt bleibt weg). */
+    static void pause(Context c, String fid, int minuten, int art) {
+        if (fid == null) return;
+        NotificationManager nm = c.getSystemService(NotificationManager.class);
+        String kanal = art == LAUT ? "pause" : "pause_leise";
+        if (art == NACHFUEHREN) {
+            kanal = null;
+            for (android.service.notification.StatusBarNotification n : nm.getActiveNotifications())
+                if (n.getId() == ID && n.getNotification().getChannelId().startsWith("pause")) kanal = n.getNotification().getChannelId();
+            if (kanal == null) return;
+        }
+        NotificationChannel k = new NotificationChannel("pause", c.getString(R.string.paused_title), NotificationManager.IMPORTANCE_HIGH);
+        k.setSound(null, null);
+        k.enableVibration(false);
+        nm.createNotificationChannel(k);
+        nm.createNotificationChannel(new NotificationChannel("pause_leise", c.getString(R.string.paused_title), NotificationManager.IMPORTANCE_LOW));
+        if (art != NACHFUEHREN) nm.cancel(ID); // ein Update klappt nicht auf
+        Notification.Builder b = new Notification.Builder(c, kanal)
+                .setSmallIcon(android.R.drawable.ic_media_pause)
+                .setContentTitle(c.getString(R.string.pause_note_title, minuten))
+                .setContentText(c.getString(R.string.pause_note_text))
+                .setOnlyAlertOnce(true)
+                .setCategory(Notification.CATEGORY_STATUS);
+        knopf(c, b, 0, c.getString(R.string.resume_agent), fid + ":weiter");
+        knopf(c, b, 1, c.getString(R.string.stop_agent), fid + ":stop");
+        nm.notify(ID, b.build());
+    }
+
+    /** Stille Meldung, warum die Blase weg ist: Pause nach n min abgelaufen, der Agent hat gestoppt. */
+    static void abgelaufen(Context c, int minuten) {
+        NotificationManager nm = c.getSystemService(NotificationManager.class);
+        nm.createNotificationChannel(new NotificationChannel("pause_leise", c.getString(R.string.paused_title), NotificationManager.IMPORTANCE_LOW));
+        nm.notify(ID, new Notification.Builder(c, "pause_leise")
+                .setSmallIcon(android.R.drawable.ic_media_pause)
+                .setContentTitle(c.getString(R.string.expired_title))
+                .setContentText(c.getString(R.string.expired_text, minuten))
+                .setStyle(new Notification.BigTextStyle().bigText(c.getString(R.string.expired_text, minuten)))
+                .setAutoCancel(true)
+                .setCategory(Notification.CATEGORY_STATUS)
+                .build());
+    }
+
+    static void weg(Context c) { c.getSystemService(NotificationManager.class).cancel(ID); }
+
+    private static void knopf(Context c, Notification.Builder b, int i, String text, String antwort) {
+        Intent a = new Intent(c, Antwort.class).putExtra("antwort", antwort);
+        PendingIntent pi = PendingIntent.getBroadcast(c, i, a, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        b.addAction(new Notification.Action.Builder(null, text, pi).build());
+    }
+
     private void zeige(Context c, Intent intent) {
         NotificationManager nm = c.getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel("meldung", c.getString(R.string.channel_messages), NotificationManager.IMPORTANCE_DEFAULT));
         nm.createNotificationChannel(new NotificationChannel("dringend", c.getString(R.string.channel_urgent), NotificationManager.IMPORTANCE_HIGH));
-        nm.cancel(ID); // neue statt aktualisierte Meldung, sonst kein Ton
         setResultCode(0);
         try {
             JSONObject m = new JSONObject(intent.getStringExtra("meldung"));
+            // Halt-Meldung von agent-adb: steht die Blase im Halt, meldet sie selbst (beim Zuklappen, mit Restzeit, ohne Ton)
+            if (m.optBoolean("halt") && Blase.imHalt()) { setResultCode(1); return; }
+            nm.cancel(ID); // neue statt aktualisierte Meldung, sonst kein Ton
             if (!m.has("titel")) { setResultCode(1); return; }
             String kanal = m.optInt("prio", 3) >= 5 ? "dringend" : "meldung";
             Notification.Builder b = new Notification.Builder(c, kanal)
@@ -46,11 +102,7 @@ public class Meldung extends BroadcastReceiver {
                         .setChronometerCountDown(m.optBoolean("rueckwaerts"));
             }
             JSONArray k = m.optJSONArray("knoepfe");
-            for (int i = 0; k != null && i < k.length(); i++) {
-                Intent a = new Intent(c, Antwort.class).putExtra("antwort", k.getJSONArray(i).getString(1));
-                PendingIntent pi = PendingIntent.getBroadcast(c, i, a, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-                b.addAction(new Notification.Action.Builder(null, k.getJSONArray(i).getString(0), pi).build());
-            }
+            for (int i = 0; k != null && i < k.length(); i++) knopf(c, b, i, k.getJSONArray(i).getString(0), k.getJSONArray(i).getString(1));
             nm.notify(ID, b.build());
             if (nm.areNotificationsEnabled() && nm.getNotificationChannel(kanal).getImportance() != NotificationManager.IMPORTANCE_NONE)
                 setResultCode(1);

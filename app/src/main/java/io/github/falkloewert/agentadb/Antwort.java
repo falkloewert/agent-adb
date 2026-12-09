@@ -8,7 +8,8 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
 
-/** Knopf einer Meldung: schreibt "<frage-id>:<antwort>" nach files/antwort (agent-adb liest es per adb) und räumt die Meldung weg. */
+/** Knopf einer Meldung: schreibt "<frage-id>:<antwort>" nach files/antwort (agent-adb liest es per adb), räumt die Meldung weg
+ *  und sagt es der Blase (im Halt: Fortsetzen oder Stoppen). */
 public class Antwort extends BroadcastReceiver {
     @Override
     public void onReceive(Context c, Intent intent) {
@@ -20,6 +21,8 @@ public class Antwort extends BroadcastReceiver {
         } catch (Exception e) {
             return;
         }
-        if (tmp.renameTo(new File(dir, "antwort"))) c.getSystemService(NotificationManager.class).cancel(Meldung.ID);
+        if (!tmp.renameTo(new File(dir, "antwort"))) return;
+        c.getSystemService(NotificationManager.class).cancel(Meldung.ID);
+        Blase.ausMeldung(intent.getStringExtra("antwort")); // Blase sofort aus dem Halt, nicht erst beim nächsten Befehl des Agenten
     }
 }

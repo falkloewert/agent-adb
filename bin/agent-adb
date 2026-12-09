@@ -8,12 +8,12 @@
   agent-adb adb <adb args>        adb through the wrapper: heartbeat to the app, checks pause, cancel and touches
   agent-adb ask "Please do X"     (after start) question at the bubble with buttons, waits up to 8.5 min for the user's answer (typed
                                   text on stderr as "Instruction from the user: …"). Exit: done 0, cancelled 3, no
-                                  answer 1, 4: the user took the phone ("Need phone", continue with `wait`) or another
+                                  answer 1, 4: the user took the phone ("Need device", continue with `wait`) or another
                                   session holds it (stderr says which)
   agent-adb say "text"            only speak, do not wait
-  agent-adb wait                  after exit 4: waits up to 570 s for "Continue" and prints the user's instruction;
-                                  exit 4: call `wait` again, after 30 min of pause ask in the chat
-  agent-adb end ["result"]        restores the screen timeout, notification "Agent done, phone free" (after the user
+  agent-adb wait                  after exit 4: waits up to 570 s for "Resume" and prints the user's message;
+                                  exit 4: call `wait` again; exit 3 after 10 min of pause (stopped, like "Stop agent")
+  agent-adb end ["result"]        restores the screen timeout, notification "Agent done, device free" (after the user
                                   cancelled: "Agent cancelled", without green). The optional sentence (what was done
                                   or changed, no secrets) shows in the app's history
   agent-adb who                   who holds the phone, who waits
@@ -81,7 +81,7 @@ if not D:
 STAND = Path.home() / ".cache" / f"agent-adb-{D.split(':')[0]}"
 SPERRE = STAND.with_name(STAND.name + "-sperre")
 PULS = STAND.with_name(STAND.name + "-puls")  # Zeitpunkt des letzten Lebenszeichens an die App (Hülle)
-START = STAND.with_name(STAND.name + "-start")  # Frage-ID des Knopfs „Ich brauch das Handy“ aus der Start-Meldung
+START = STAND.with_name(STAND.name + "-start")  # Frage-ID des Knopfs „Ich brauch das Gerät“ aus der Start-Meldung
 ICH = os.environ.get("T3CODE_THREAD_ID") or os.environ.get("CLAUDE_CODE_SESSION_ID") or "ohne-thread"
 VERFALL = 3600
 PIPER = C.get("PIPER") or shutil.which("piper")
@@ -269,7 +269,7 @@ def gesperrt():
 def entsperren_lassen(bis):  # False: noch gesperrt. bis: Grenze, Bash beendet nach seinem Timeout
     if not gesperrt():
         return True
-    rand("frage", T("Das Handy ist gesperrt. Bitte entsperren.", "The phone is locked. Please unlock it."))
+    rand("frage", T("Das Gerät ist gesperrt. Bitte entsperren.", "The device is locked. Please unlock it."))
     while gesperrt():
         if time.time() > bis:
             rand("liest")
@@ -371,11 +371,11 @@ def ntfy(pfad, token, daten=None, methode=None):
         return r.read().decode()
 
 
-def meldung(prio, titel, text, knoepfe=(), uhr=None):
+def meldung(prio, titel, text, knoepfe=(), uhr=None, halt=False):
     """Meldung über die App, per ntfy nur ersatzweise oder mit AGENT_ADB_NTFY=1. knoepfe: knopf(…)-Paare,
     uhr: Zeitanzeige in s, zählt seit uhr hoch. Herunterzählen kann die App auch, „14:56“ neben „Antworte bis 13:56“
     las sich aber wie eine Uhrzeit, deshalb steht die Frist nur im Text."""
-    m = {"titel": titel, "text": text, "prio": prio, "knoepfe": list(knoepfe)}
+    m = {"titel": titel, "text": text, "prio": prio, "knoepfe": list(knoepfe), **({"halt": True} if halt else {})}
     if uhr:
         m["uhr"] = int(uhr * 1000)
     # Ergebnis 1 setzt die App nur, wenn die Meldung sichtbar ist (Benachrichtigungen an, Kanal nicht stumm)
@@ -439,7 +439,7 @@ def letzte_antwort(fid, seit):
     return treffer[-1][1].split(":", 1)[1] if treffer else None
 
 
-def anweisung():  # Text aus der Blase („Weiter“ mit Anweisung), einmal ausgeben. stderr: stdout gehört dem adb-Befehl
+def anweisung():  # Nachricht aus der Blase (mit Fortsetzen, Stoppen oder als Antwort), einmal ausgeben. stderr: stdout gehört dem adb-Befehl
     t = adb("cat", APPDIR + "/anweisung 2>/dev/null")
     if t:
         adb("rm", "-f", APPDIR + "/anweisung")
@@ -447,7 +447,7 @@ def anweisung():  # Text aus der Blase („Weiter“ mit Anweisung), einmal ausg
 
 
 def frage(text):
-    # Die Frage-ID von `start` teilt sich die Blase: Tippt der Nutzer dort, gilt das hier als „Ich brauch das Handy“
+    # Die Frage-ID von `start` teilt sich die Blase: Tippt der Nutzer dort, gilt das hier als „Ich brauch das Gerät“
     fid = start_lesen().get("fid") or str(random.randrange(10**6))
     ab, bis, alt = int(time.time()), T0 + 510, None  # mit Nacharbeit unter dem Bash-Höchstwert von 600 s
     w = adb("dumpsys", "window").replace(" ", "")
@@ -456,13 +456,13 @@ def frage(text):
     zu = not w or "showing=true" in w or not start_lesen().get("fid") or "com.android.settings/" in adb(
         "dumpsys activity activities | grep -m1 topResumedActivity")
     rand("frage", T("Ich brauche dich. ", "I need you. ") + text, text)
-    # Knopftexte kurz: Android kürzt bei drei Knöpfen nebeneinander, „Ich brauch das Handy“ wurde zu „Ich brauch das…“
+    # Knopftexte kurz: Android kürzt bei drei Knöpfen nebeneinander, „Ich brauch das Gerät“ wurde zu „Ich brauch das…“
     # Entsperrt zeigt die Blase die Frage, die Meldung kommt dann still (Prio 3) nur als Rückfall in die Leiste;
     # Overlays sieht man auf dem Sperrbildschirm nicht, dort weckt sie laut (Prio 5)
     meldung(5 if zu else 3, T("✋ Agent braucht dich", "✋ Agent needs you"),
             text + time.strftime(T(" Antworte bis %H:%M.", " Answer by %H:%M."), time.localtime(bis)),
-            [knopf(T("Weiter", "Continue"), fid + ":ok"), knopf(T("Brauch Handy", "Need phone"), fid + ":pause"),
-             knopf(T("Abbrechen", "Cancel"), fid + ":stop")])
+            [knopf(T("Weiter", "Continue"), fid + ":ok"), knopf(T("Brauch Gerät", "Need device"), fid + ":pause"),
+             knopf(T("Agent stoppen", "Stop agent"), fid + ":stop")])
     adb("input", "keyevent", "KEYCODE_WAKEUP")
     ereignis("frage")
     gehalten = False
@@ -474,6 +474,8 @@ def frage(text):
             continue
         alt = r
         if r in ("ok", "weiter"):
+            if START.exists():  # Halt vorbei: sonst gälte beim nächsten Halt die alte halt_seit
+                START.write_text(json.dumps({k: v for k, v in start_lesen().items() if k not in ("gemeldet", "halt_seit")}))
             if gehalten:
                 ereignis("weiter")
             if start_lesen().get("liest"):
@@ -487,17 +489,14 @@ def frage(text):
             if START.exists():  # nächster adb-Befehl über die Hülle endet dann mit 3
                 START.write_text(json.dumps({**start_lesen(), "stop": True}))
             rand("aus")
-            meldung(3, T("🛑 Abgebrochen", "🛑 Cancelled"), T("Agent hört auf und meldet sich im Chat.", "The agent stops and gets back to you in the chat."))
-            print("cancelled"); return 3
+            meldung(3, T("🛑 Gestoppt", "🛑 Stopped"), T("Agent hört auf und meldet sich im Chat.", "The agent stops and gets back to you in the chat."))
+            print("cancelled"); anweisung(); return 3
         if r == "pause":  # bis zum Ende dieses Aufrufs auf „Weiter“ warten, danach übernimmt `warte`
             ereignis("halt")
             gehalten = True
             rand("halt")
             # Prio 3: still, die Blase zeigt „Weiter“ schon; Prio 5 klappte oben auf und verdeckte sie
-            meldung(3, T("📱 Handy gehört dir", "📱 The phone is yours"),
-                    time.strftime(T("Tippe „Weiter“ in der Blase oder hier, wenn du fertig bist, spätestens %H:%M.",
-                                    "Tap “Continue” in the bubble or here when you are done, by %H:%M at the latest."), time.localtime(time.time() + 1800)),
-                    [knopf(T("Weiter", "Continue"), fid + ":weiter"), knopf(T("Abbrechen", "Cancel"), fid + ":stop")])
+            haltmeldung(fid)
     if gehalten:
         print("agent-adb: the user has the phone (button \"Need phone\"). Call `agent-adb wait`.", file=sys.stderr)
         return 4
@@ -541,9 +540,18 @@ def start_lesen():
         return {}
 
 
+HALT_MAX = 600  # s Halt, dann stoppt der Agent; die Blase stoppt nach derselben Zeit selbst (Blase.PAUSE_MAX)
+
+
+def haltmeldung(fid):  # halt: entfällt, wenn die Blase im Halt steht (sie meldet beim Zuklappen selbst, mit Restzeit, ohne Ton)
+    meldung(3, T("⏸ Agent pausiert", "⏸ Agent paused"),
+            T("Nach 10 min stoppt er von selbst. Das Gerät gehört dir.", "Stops by itself after 10 min. The device is yours."),
+            [knopf(T("Agent fortsetzen", "Resume agent"), fid + ":weiter"), knopf(T("Agent stoppen", "Stop agent"), fid + ":stop")], halt=True)
+
+
 def pausenknopf():  # Knopf für die Meldungen, solange `start` gilt
     fid = start_lesen().get("fid")
-    return [knopf(T("Ich brauch das Handy", "I need the phone"), fid + ":pause")] if fid else []
+    return [knopf(T("Ich brauch das Gerät", "I need the device"), fid + ":pause")] if fid else []
 
 
 def timeout_zurueck():  # Bildschirm-Timeout von vor `uebernehme`, STAND bleibt für das nächste Übernehmen
@@ -553,7 +561,7 @@ def timeout_zurueck():  # Bildschirm-Timeout von vor `uebernehme`, STAND bleibt 
 
 
 def weiter(nur_lebt=False, warte=False, ansage=None, frist=None):
-    """Countdown nach Leerlauf (nur_lebt: nur Lebenszeichen). Hat der Nutzer „Ich brauch das Handy“ getippt (Blase oder Meldung),
+    """Countdown nach Leerlauf (nur_lebt: nur Lebenszeichen). Hat der Nutzer „Ich brauch das Gerät“ getippt (Blase oder Meldung),
     erst bis 100 s (warte: bis 570 s ab Aufruf) auf „Weiter“ warten. Exit 0 weiter (gibt die Anweisung des Nutzers aus),
     3 abgebrochen, 4 der Nutzer hat das Handy noch. Liest der Agent nur (START liest), nach „Weiter“ zurück aufs Auge, ohne Countdown.
     frist: Ende des Wartens (Zeit), sonst 100 s bzw. 570 s ab Aufruf."""
@@ -567,22 +575,28 @@ def weiter(nur_lebt=False, warte=False, ansage=None, frist=None):
             if r == "pause":
                 rand("halt")  # jedes Mal: holt Blase und Violett zurück, falls der Dienst inzwischen weg ist
             if not s.get("gemeldet") and r == "pause":
-                meldung(3, T("📱 Handy gehört dir", "📱 The phone is yours"),
-                        T("Tippe „Weiter“ in der Blase oder hier, wenn du fertig bist.", "Tap “Continue” in the bubble or here when you are done."),
-                        [knopf(T("Weiter", "Continue"), fid + ":weiter"), knopf(T("Abbrechen", "Cancel"), fid + ":stop")])
+                haltmeldung(fid)
                 s = {**s, "gemeldet": True, "halt_seit": int(time.time())}
                 START.write_text(json.dumps(s))
                 ereignis("halt")
-            if warte and r == "pause" and time.time() - s.get("halt_seit", time.time()) > 1800:
-                print("agent-adb: the user has had the phone for over 30 min. Stop waiting, ask in the chat.", file=sys.stderr)
-                return 4
+            if r == "pause" and time.time() - s.get("halt_seit", time.time()) > HALT_MAX:  # Ersatz, falls die App nicht selbst stoppt
+                START.write_text(json.dumps({**s, "stop": True}))
+                rand("aus")
+                meldung(3, T("⌛ Pause abgelaufen", "⌛ Pause expired"), T("Agent hört auf und meldet sich im Chat.", "The agent stops and gets back to you in the chat."))
+                print("agent-adb: paused for over 10 min, stopped. Call `agent-adb end` and tell the user in the chat.", file=sys.stderr)
+                anweisung()
+                return 3
             bis = frist or (T0 + 570 if warte else time.time() + 100)
+            if r == "pause":  # nicht über die Grenze hinaus warten: Exit 4, der nächste `wait` stoppt oben
+                bis = min(bis, s.get("halt_seit", time.time()) + HALT_MAX + 3)
             while r not in ("weiter", "stop") and time.time() < bis:  # None (nicht lesbar): weiter warten
                 time.sleep(3)
                 r = letzte_antwort(fid, s["seit"]) or r
             if r == "stop":
                 START.write_text(json.dumps({**s, "stop": True}))
-                print("agent-adb: the user cancelled. Call `agent-adb end` and ask in the chat.", file=sys.stderr)
+                print("agent-adb: the user stopped you (button, or the pause ran over 10 min). Call `agent-adb end` and "
+                      "ask in the chat; a message from the user follows if they typed one.", file=sys.stderr)
+                anweisung()
                 return 3
             if r != "weiter":
                 print("agent-adb: the user has the phone (button \"I need the phone\"). Call `agent-adb wait` "
@@ -627,7 +641,7 @@ def main(a):
         return 0
     if a[:1] == ["start"] and not nehmen(a[1] if len(a) > 1 else ""):
         return 4
-    if a[:1] == ["frage"] and not start_lesen().get("fid"):  # ohne Sitzung könnte `wait` nach „Brauch Handy“ nicht weiterwarten
+    if a[:1] == ["frage"] and not start_lesen().get("fid"):  # ohne Sitzung könnte `wait` nach „Brauch Gerät“ nicht weiterwarten
         print("agent-adb: call `agent-adb start` first.", file=sys.stderr)
         return 2
     if a[:1] in (["frage"], ["sag"]) and not auffrischen(nehmen=a[0] == "frage"):  # sag allein belegt nichts
@@ -642,9 +656,9 @@ def main(a):
         ereignis("start", seit=lauf, zweck=a[1] if len(a) > 1 else "", name=programm(), wartete=int(WARTETE))
         rand("liest")
         t, seit_text = seit()
-        meldung(3, T("👁 Agent liest mit", "👁 Agent is reading"), seit_text + T(" Du kannst das Handy weiter benutzen. Bevor er tippt, zählt die Blase 5 s herunter.",
-                                                                                   " You can keep using the phone. Before it taps, the bubble counts down 5 s."),
-                [knopf(T("Ich brauch das Handy", "I need the phone"), fid + ":pause")], t)
+        meldung(3, T("👁 Agent liest mit", "👁 Agent is reading"), seit_text + T(" Du kannst das Gerät weiter benutzen. Bevor er tippt, zählt die Blase 5 s herunter.",
+                                                                                   " You can keep using the device. Before it taps, the bubble counts down 5 s."),
+                [knopf(T("Ich brauch das Gerät", "I need the device"), fid + ":pause")], t)
         verlauf_schicken()
         return 0
     if a[:1] == ["uebernehme"]:
@@ -667,17 +681,17 @@ def main(a):
         was = s["was"] + " – " if s.get("was") else ""
         t, seit_text = seit()
         # Titel kurz, sonst kürzt Android ihn neben der Uhr; „seit“ vorn, damit es zugeklappt sichtbar bleibt
-        text = was + T("bitte nicht bedienen, bis „fertig“ kommt. Weißer Rand: kurz frei.", "please don't use the phone until “done”. White edge: briefly free.")
+        text = was + T("bitte nicht bedienen, bis „fertig“ kommt. Weißer Rand: kurz frei.", "please don't use the device until “done”. White edge: briefly free.")
         meldung(3, T("🤖 Agent arbeitet", "🤖 Agent is working"), seit_text + " " + text[:1].upper() + text[1:],
-                [knopf(T("Ich brauch das Handy", "I need the phone"), s["fid"] + ":pause")], t)
-        return weiter(ansage=T("Ich übernehme gleich das Handy.", "I'm about to take over the phone."), frist=T0 + 90)  # Blase getippt: wartet wie `weiter`
+                [knopf(T("Ich brauch das Gerät", "I need the device"), s["fid"] + ":pause")], t)
+        return weiter(ansage=T("Ich übernehme gleich das Gerät.", "I'm about to take over the device."), frist=T0 + 90)  # Blase getippt: wartet wie `weiter`
     if a[:1] == ["liest"]:
         s = start_lesen()
         if s.get("fid") and not s.get("liest") and not s.get("stop"):
             START.write_text(json.dumps({**s, "liest": True}))
             timeout_zurueck()
             rand("liest")
-            meldung(3, T("👁 Agent liest mit", "👁 Agent is reading"), seit()[1] + T(" Du kannst das Handy wieder benutzen.", " You can use the phone again."), pausenknopf(), seit()[0])
+            meldung(3, T("👁 Agent liest mit", "👁 Agent is reading"), seit()[1] + T(" Du kannst das Gerät wieder benutzen.", " You can use the device again."), pausenknopf(), seit()[0])
         return 0
     if a[:1] in (["weiter"], ["lebt"], ["warte"]):
         b = fremd(sperre())
@@ -714,11 +728,11 @@ def main(a):
         for f in (STAND, PULS, START):
             f.unlink(missing_ok=True)
         if abgebrochen:
-            rand("aus", T("Abgebrochen. Das Handy ist wieder frei.", "Cancelled. The phone is free again."))
-            meldung(4, T("🛑 Agent abgebrochen", "🛑 Agent cancelled"), T("Du hast den Lauf abgebrochen. Handy ist wieder frei.", "You cancelled the run. The phone is free again."))
+            rand("aus", T("Abgebrochen. Das Gerät ist wieder frei.", "Cancelled. The device is free again."))
+            meldung(4, T("🛑 Agent abgebrochen", "🛑 Agent cancelled"), T("Du hast den Lauf abgebrochen. Gerät ist wieder frei.", "You cancelled the run. The device is free again."))
         else:
-            rand("fertig", T("Fertig. Das Handy ist wieder frei.", "Done. The phone is free again."))
-            meldung(4, T("✅ Agent fertig", "✅ Agent done"), T("Handy ist wieder frei.", "The phone is free again."))
+            rand("fertig", T("Fertig. Das Gerät ist wieder frei.", "Done. The device is free again."))
+            meldung(4, T("✅ Agent fertig", "✅ Agent done"), T("Gerät ist wieder frei.", "The device is free again."))
         sperre(lambda s: s.update(besitzer=None) if fremd(s) is None else None)
         subprocess.run(["find", str(Path.home() / ".cache/agent-adb-voice"), "-name", "*.wav", "-mtime", "+7", "-delete"], capture_output=True)
         adb("find", APPDIR, "-name", "'*.wav'", "-mtime", "+7", "-delete")

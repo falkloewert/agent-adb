@@ -5,7 +5,7 @@ meldet jeder adb-Befehl der Leuchtrand-App ein Lebenszeichen (höchstens alle 10
 Ohne Lebenszeichen zeigt die App nach 20 s „Leerlauf“ (weiß, Handy kurz frei) und nach 5 min „hängt“ (rot).
 Der erste Befehl nach Leerlauf ruft `agent-adb weiter` auf (5 s blau blinkend mit Ansage), erst dann läuft er.
 Vor jedem Befehl liest sie files/antwort der App (ein adb-Weg, gemessen 50–90 ms): Hat der Nutzer in der Blase oder der
-Meldung „Ich brauch das Handy“ oder „Abbrechen“ getippt, läuft `agent-adb weiter` und der Befehl nicht (Exit 4/3).
+Meldung „Ich brauch das Gerät“ oder „Abbrechen“ getippt, läuft `agent-adb weiter` und der Befehl nicht (Exit 4/3).
 Im selben Weg liest sie files/finger (letzte Berührung des Nutzers, schreibt die Blase): Neue Berührung seit dem letzten
 Befehl, dann wartet sie bis 5 s danach und der Befehl läuft nicht (Exit 6), der Agent prüft erst den Bildschirm.
 Das Lebenszeichen geht über `agent-adb lebt`. Nach einem Screenshot blitzt der Bildschirm. Scheitert ein Befehl,

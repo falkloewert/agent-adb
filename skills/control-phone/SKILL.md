@@ -24,7 +24,7 @@ Set a Bash timeout of at least 300000 ms on adb commands that change something (
 | Exit | Meaning | What you do |
 |---|---|---|
 | 3 | User pressed "Cancel" | `agent-adb end`, ask in chat |
-| 4 | User tapped the bubble or "I need the phone" (command did not run) | `agent-adb wait` until exit 0; after 30 min of pause it says so, then ask in chat. If it prints an instruction from the user, follow it like a chat message |
+| 4 | User tapped the bubble or "I need the device" (command did not run) | `agent-adb wait` until exit 0; after 30 min of pause it says so, then ask in chat. If it prints an instruction from the user, follow it like a chat message |
 | 4 from `start`, or with stderr "phone held by" | Another agent session holds the phone (stderr names it) | Do not interfere with raw adb, ask the user |
 | 5 | Phone stays locked | `agent-adb end`, ask in chat |
 | 7 from `start` | Phone not reachable (wireless adb is off after a phone restart, or the address changed) | Tell the user; reconnect as in skill setup-phone, step 6 |
@@ -32,7 +32,7 @@ Set a Bash timeout of at least 300000 ms on adb commands that change something (
 
 ### Ask the user on the phone
 
-`agent-adb ask "Please unlock the banking app."` shows the question at the bubble with buttons "Continue", "Need phone", "Cancel" and waits: exit 0 continue (typed text appears on stderr as an instruction from the user), 3 cancelled, 1 no answer after 8.5 min, 4 the user tapped "Need phone" (continue with `agent-adb wait` as for exit 4 above) or another session holds the phone (stderr says so: ask the user). Lines starting with `app slow:` on stderr are timing diagnostics for the app, ignore them. Keep questions short and phrased as a request. `agent-adb say "…"` only speaks (needs a voice, see below), e.g. "I asked you something in the chat."
+`agent-adb ask "Please unlock the banking app."` shows the question at the bubble with buttons "Continue", "Need device", "Cancel" and waits: exit 0 continue (typed text appears on stderr as an instruction from the user), 3 cancelled, 1 no answer after 8.5 min, 4 the user tapped "Need device" (continue with `agent-adb wait` as for exit 4 above) or another session holds the phone (stderr says so: ask the user). Lines starting with `app slow:` on stderr are timing diagnostics for the app, ignore them. Keep questions short and phrased as a request. `agent-adb say "…"` only speaks (needs a voice, see below), e.g. "I asked you something in the chat."
 
 ### Bubble and edge
 

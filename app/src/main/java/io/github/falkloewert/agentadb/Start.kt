@@ -22,6 +22,7 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -67,7 +68,6 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -87,11 +87,14 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.Job
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.ui.unit.TextUnit
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
+import androidx.lifecycle.compose.LifecycleStartEffect
+import kotlin.math.roundToInt
 
-/** Startbildschirm: Verlauf der Läufe, Berechtigungen, Ansage (gilt für jeden Agenten, RandDienst liest sie), Rand testen. Stil nach sameerasw/essentials. */
+/** Startbildschirm: Verlauf der Läufe, Berechtigungen, Ansage (gilt für jeden Agenten, RandDienst liest sie), Aussehen von Blase und Rand als eigene Seite. Stil nach sameerasw/essentials. */
 class Start : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -116,18 +119,7 @@ private fun Thema(inhalt: @Composable () -> Unit) {
     }
 }
 
-/** Farbe und Satz je Zustand, wie RandDienst sie zeigt. */
-private fun randFarbe(z: String?): Color? = when (z) {
-    "arbeitet", "gleich" -> Color(0xFF4C8DFF)
-    "frage" -> Color(0xFFFF9800)
-    "halt" -> Color(0xFFB388FF)
-    "haengt" -> Color(0xFFFF3B30)
-    "fertig" -> Color(0xFF3DDC84)
-    "leerlauf" -> Color(0xFFFFFFFF)
-    "liest" -> Color(0xFF9E9E9E)
-    else -> null
-}
-
+/** Satz je Zustand, wie RandDienst ihn zeigt. */
 private fun satz(z: String?): Int = when (z) {
     null -> R.string.status_ready
     "frage" -> R.string.status_question
@@ -153,20 +145,20 @@ private fun Bildschirm() {
     var zustand by remember { mutableStateOf(RandDienst.aktuell) }
     var overlay by remember { mutableStateOf(darfZeichnen(c)) }
     var melden by remember { mutableStateOf(darfMelden(c)) }
-    var test by remember { mutableStateOf<String?>(null) }
-    var testJob by remember { mutableStateOf<Job?>(null) }
     var testlauf by remember { mutableStateOf(RandDienst.testlauf) }
+    var blasenTest by remember { mutableStateOf(RandDienst.blasentest) }
     var verlauf by remember { mutableStateOf<Verlauf?>(null) }
     var offen by rememberSaveable { mutableStateOf<Long?>(null) }  // Beginn des Laufs: das Detail zeigt immer den neuesten Stand
+    var aussehen by rememberSaveable { mutableStateOf(false) }
     var alleLaeufe by rememberSaveable { mutableStateOf(false) }
     val rollen = rememberScrollState()  // hier oben, damit Zurück aus dem Detail an derselben Stelle landet
-    val scope = rememberCoroutineScope()
 
     // ponytail: fragt jede Sekunde ab statt auf Ereignisse zu hören, reicht für einen Bildschirm, den man kurz öffnet
     LaunchedEffect(Unit) {
         while (true) {
             zustand = RandDienst.aktuell
             testlauf = RandDienst.testlauf
+            blasenTest = RandDienst.blasentest
             overlay = darfZeichnen(c)
             melden = darfMelden(c)
             Verlauf.neu(c, verlauf)?.let { verlauf = it }
@@ -174,18 +166,10 @@ private fun Bildschirm() {
         }
     }
     val meldenAnfrage = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { melden = it }
-
-    // Den Test beendet RandDienst selbst nach 3 s, auch wenn die App vorher zugeht; hier nur die Markierung am Knopf
-    fun probe(z: String) {
-        c.startForegroundService(Intent(c, RandDienst::class.java).putExtra("zustand", z).putExtra("test", true))
-        testJob?.cancel()
-        test = z
-        zustand = z
-        testlauf = true
-        testJob = scope.launch { delay(3000); test = null }
-    }
     val agentDran = zustand != null && !testlauf
 
+    BackHandler(aussehen) { aussehen = false }
+    if (aussehen) { AussehenSeite(zustand, blasenTest, overlay, agentDran) { aussehen = false }; return }
     val detail = verlauf?.laeufe?.find { it.von == offen }
     BackHandler(detail != null) { offen = null }
     detail?.let { LaufDetail(it, agentDran, verlauf?.stand ?: 0) { offen = null }; return }
@@ -195,7 +179,7 @@ private fun Bildschirm() {
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Spacer(Modifier.height(24.dp))
-        Held(zustand)
+        Held(zustand, zustand?.let { Color(Aussehen.farbe(Aussehen.schema(e), it)) })
         Spacer(Modifier.height(16.dp))
         Text(stringResource(R.string.app_name), style = MaterialTheme.typography.displaySmall, fontWeight = FontWeight.Medium)
         Text(stringResource(if (testlauf) R.string.test_running else satz(zustand)), color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -231,41 +215,21 @@ private fun Bildschirm() {
             Column(Modifier.weight(1f)) {
                 Text(stringResource(R.string.volume, laut.toInt()))
                 Klein(stringResource(R.string.volume_summary))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    fun setze(v: Float) { laut = v.coerceIn(0f, 100f); e.edit().putInt("lautstaerke", laut.toInt()).apply() }
-                    IconButton({ setze(laut - 10) }, enabled = stimme) { Icon(Symbol.minus, stringResource(R.string.quieter)) }
-                    Slider(laut, { setze(it) }, Modifier.weight(1f), enabled = stimme, valueRange = 0f..100f)
-                    IconButton({ setze(laut + 10) }, enabled = stimme) { Icon(Symbol.plus, stringResource(R.string.louder)) }
+                Regler(laut, 0f..100f, 10f, stringResource(R.string.quieter), stringResource(R.string.louder), stimme) {
+                    laut = it; e.edit().putInt("lautstaerke", it.toInt()).apply()
                 }
             }
         }
 
-        Kopf(Symbol.kreis, stringResource(R.string.test_edge))
-        Zeile(0, 1) {
+        Kopf(Symbol.blase, stringResource(R.string.look))
+        Zeile(0, 1, { aussehen = true }) {
+            Icon(Symbol.blase, null, tint = MaterialTheme.colorScheme.primary)
             Column(Modifier.weight(1f)) {
-                Text(stringResource(R.string.test_edge_summary))
-                if (agentDran) Klein(stringResource(R.string.test_blocked_agent))
-                else if (!overlay) Klein(stringResource(R.string.test_blocked_overlay))
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween)) {
-                    val wahl = listOf("arbeitet" to R.string.state_working, "frage" to R.string.state_question, "fertig" to R.string.state_done)
-                    wahl.forEachIndexed { i, (z, name) ->
-                        ToggleButton(
-                            checked = test == z,
-                            onCheckedChange = { probe(z) },
-                            enabled = overlay && !agentDran,
-                            modifier = Modifier.weight(1f),
-                            shapes = when (i) {
-                                0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
-                                wahl.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()
-                                else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
-                            },
-                        ) { Text(stringResource(name)) }
-                    }
-                }
+                Text(stringResource(R.string.look_entry))
+                Klein(stringResource(R.string.look_entry_summary))
             }
+            Icon(Symbol.weiter, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-
         Klein(
             stringResource(R.string.footer),
             Modifier.padding(vertical = 24.dp, horizontal = 8.dp),
@@ -273,15 +237,262 @@ private fun Bildschirm() {
     }
 }
 
-/** Handy als Strichzeichnung auf einer langsam drehenden Keks-Form, der Rand leuchtet in der Farbe des Zustands. */
+/** Eigene Seite fürs Aussehen von Blase und Rand. Solange sie offen ist, laufen Blase und Rand als Test (die Leiste oben
+ *  wählt den Zustand und bleibt beim Scrollen stehen); jede Einstellung wirkt sofort, Blase und Rand hören auf die
+ *  Einstellungen. Zurück oder App verlassen beendet den Test. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun Held(zustand: String?) {
+private fun AussehenSeite(zustand: String?, blasenTest: Boolean, overlay: Boolean, agentDran: Boolean, zurueck: () -> Unit) {
+    val c = LocalContext.current
+    val e = remember { c.getSharedPreferences("einstellungen", Context.MODE_PRIVATE) }
+    var design by remember { mutableStateOf(Aussehen.design(e)) }
+    var schema by remember { mutableStateOf(Aussehen.schema(e)) }
+    var hell by remember { mutableStateOf(Aussehen.hell(e)) }
+    var groesse by remember { mutableStateOf(e.getString("blase_groesse", null) ?: "m") }
+    var zacken by remember { mutableFloatStateOf(Aussehen.zacken(e).toFloat()) }
+    var stil by remember { mutableStateOf(e.getString("stil", "wabern")!!) }
+    // Jeder Stil merkt sich Dicke und Stärke selbst (wie RandView sie liest)
+    fun dickeVon(s: String) = e.getInt("dicke_$s", e.getInt("dicke", RandDienst.DICKE)).toFloat()
+    fun wellenVon(s: String) = e.getInt("wellen_$s", e.getInt("wellen", RandDienst.WELLEN)).toFloat()
+    var dicke by remember { mutableFloatStateOf(dickeVon(stil)) }
+    var wellen by remember { mutableFloatStateOf(wellenVon(stil)) }
+    var beruehrt by remember { mutableStateOf(false) }  // Test „Berührt“: Tipp-Zeichen und 3…1 dauern 5 s
+    LaunchedEffect(beruehrt) { if (beruehrt) { delay(5000); beruehrt = false } }
+
+    // Echte Blase und Rand im gewählten Zustand; Tippen und Ziehen wirken wie bei einem Agenten
+    fun testen(z: String) {
+        val finger = z == "beruehrt"  // Berührung außerhalb der Blase, während der Agent arbeitet
+        c.startForegroundService(Intent(c, RandDienst::class.java).putExtra("zustand", if (finger) "arbeitet" else z).putExtra("test", true)
+            .putExtra("blasentest", true).putExtra("fid", "test").putExtra("finger", finger)
+            .putExtra("frage", if (z == "frage") c.getString(R.string.test_question) else null))
+        beruehrt = finger
+    }
+    val testbar = overlay && !agentDran
+    LifecycleStartEffect(testbar) {
+        if (testbar) testen("arbeitet")
+        onStopOrDispose {
+            if (RandDienst.blasentest && RandDienst.aktuell != null) c.startForegroundService(Intent(c, RandDienst::class.java).putExtra("zustand", "aus"))
+        }
+    }
+
+    Column(Modifier.fillMaxSize().systemBarsPadding()) {
+        Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(zurueck) { Icon(Symbol.zurueck, stringResource(R.string.back)) }
+            Text(stringResource(R.string.look), style = MaterialTheme.typography.titleLarge)
+        }
+        // Test-Leiste: steht fest über dem Rollbereich, damit man beim Einstellen jederzeit den Zustand wechseln kann
+        Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 4.dp)) {
+            Zeile(0, 1) {
+                Column(Modifier.weight(1f)) {
+                    Text(stringResource(R.string.test_bar))
+                    Klein(stringResource(when {
+                        agentDran -> R.string.test_blocked_agent
+                        !overlay -> R.string.test_blocked_overlay
+                        else -> R.string.test_bar_summary
+                    }))
+                    val gewaehlt = if (!blasenTest) null else if (beruehrt && zustand == "arbeitet") "beruehrt" else zustand
+                    for (reihe in listOf(
+                        listOf("arbeitet" to R.string.state_working, "gleich" to R.string.state_countdown, "liest" to R.string.state_reading, "beruehrt" to R.string.state_touched),
+                        listOf("frage" to R.string.state_question, "halt" to R.string.state_pause, "haengt" to R.string.state_stuck, "fertig" to R.string.state_done),
+                    )) {
+                        Spacer(Modifier.height(8.dp))
+                        Segmente(reihe, gewaehlt, testbar) { testen(it) }
+                    }
+                }
+            }
+        }
+        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
+            Kopf(Symbol.blase, stringResource(R.string.bubble))
+            val keks = design == "keks"
+            val blasenZeilen = if (keks) 5 else 4
+            var bn = 0
+            Zeile(bn++, blasenZeilen) {
+                Column(Modifier.weight(1f)) {
+                    Text(stringResource(R.string.design))
+                    Spacer(Modifier.height(8.dp))
+                    Segmente(listOf("keks" to R.string.design_cookie, "kreis" to R.string.design_circle), design) {
+                        design = it; schema = Aussehen.schema(e, it); e.edit().putString("blase_design", it).apply()
+                    }
+                    Spacer(Modifier.height(14.dp))
+                    BlasenVorschau(design, schema, hell, zacken.roundToInt())
+                }
+            }
+            if (keks) Zeile(bn++, blasenZeilen) {
+                Column(Modifier.weight(1f)) {
+                    Text(stringResource(R.string.teeth, zacken.roundToInt()))
+                    Regler(zacken, 5f..16f, 1f, stringResource(R.string.fewer), stringResource(R.string.more)) {
+                        zacken = it.roundToInt().toFloat(); e.edit().putInt("zacken_keks", it.roundToInt()).apply()
+                    }
+                }
+            }
+            Zeile(bn++, blasenZeilen) {
+                Column(Modifier.weight(1f)) {
+                    Text(stringResource(R.string.color_scheme))
+                    Klein(stringResource(R.string.color_scheme_summary))
+                    Spacer(Modifier.height(8.dp))
+                    Schemen(Aussehen.DESIGNS.getValue(design), schema) {
+                        schema = it; e.edit().putString("schema_$design", it).apply()
+                    }
+                }
+            }
+            Zeile(bn++, blasenZeilen) {
+                Column(Modifier.weight(1f)) {
+                    Text(stringResource(R.string.appearance))
+                    Spacer(Modifier.height(8.dp))
+                    Segmente(listOf("system" to R.string.appearance_system, "hell" to R.string.appearance_light, "dunkel" to R.string.appearance_dark), hell) {
+                        hell = it; e.edit().putString("blase_hell", it).apply()
+                    }
+                }
+            }
+            Zeile(bn++, blasenZeilen) {
+                Column(Modifier.weight(1f)) {
+                    Text(stringResource(R.string.size))
+                    Spacer(Modifier.height(8.dp))
+                    Segmente(listOf("s" to R.string.size_small, "m" to R.string.size_medium, "l" to R.string.size_large), groesse) {
+                        groesse = it; e.edit().putString("blase_groesse", it).apply()
+                    }
+                }
+            }
+            Kopf(Symbol.kreis, stringResource(R.string.edge))
+            val shader = Build.VERSION.SDK_INT >= 33  // Stil und Wellen gibt es nur mit dem Shader, davor der einfache Strich
+            val wellenZeile = shader && stil != "strich"  // der schlichte Strich hat keine Wellen
+            val zeilen = 1 + (if (shader) 1 else 0) + (if (wellenZeile) 1 else 0)
+            var nr = 0
+            if (shader) Zeile(nr++, zeilen) {
+                Column(Modifier.weight(1f)) {
+                    Text(stringResource(R.string.style))
+                    Spacer(Modifier.height(8.dp))
+                    Segmente(listOf("wabern" to R.string.style_waves, "spikes" to R.string.style_spikes, "strich" to R.string.style_plain), stil) {
+                        stil = it; dicke = dickeVon(it); wellen = wellenVon(it); e.edit().putString("stil", it).apply()
+                    }
+                }
+            }
+            Zeile(nr++, zeilen) {
+                Column(Modifier.weight(1f)) {
+                    Text(stringResource(R.string.thickness, dicke.roundToInt()))
+                    Regler(dicke, 2f..40f, 2f, stringResource(R.string.thinner), stringResource(R.string.thicker)) {
+                        dicke = it; e.edit().putInt("dicke_$stil", it.roundToInt()).apply()
+                    }
+                }
+            }
+            if (wellenZeile) Zeile(nr++, zeilen) {
+                Column(Modifier.weight(1f)) {
+                    val spikes = stil == "spikes"
+                    Text(stringResource(if (spikes) R.string.spikes else R.string.waves, wellen.roundToInt()))
+                    Klein(stringResource(if (spikes) R.string.spikes_summary else R.string.waves_summary))
+                    Regler(wellen, 0f..100f, 10f, stringResource(R.string.calmer), stringResource(R.string.stronger)) {
+                        wellen = it; e.edit().putInt("wellen_$stil", it.roundToInt()).apply()
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(32.dp))
+        }
+    }
+}
+
+/** Verbundene Segmentknöpfe wie bei Essentials, einer davon gewählt. */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun Segmente(wahl: List<Pair<String, Int>>, gewaehlt: String?, enabled: Boolean = true, waehle: (String) -> Unit) {
+    Row(horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween)) {
+        wahl.forEachIndexed { i, (wert, name) ->
+            ToggleButton(
+                checked = gewaehlt == wert,
+                onCheckedChange = { waehle(wert) },
+                enabled = enabled,
+                modifier = Modifier.weight(1f),
+                shapes = when (i) {
+                    0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
+                    wahl.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()
+                    else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
+                },
+                // vier nebeneinander (Test-Leiste): weniger Rand, damit „Countdown“ in eine Zeile passt
+                contentPadding = if (wahl.size > 3) PaddingValues(horizontal = 2.dp) else ButtonDefaults.ContentPadding,
+            ) { Text(stringResource(name), maxLines = 1, softWrap = false, fontSize = if (wahl.size > 3) 13.sp else TextUnit.Unspecified) }
+        }
+    }
+}
+
+/** Die Blase in den Zuständen arbeitet, Frage, Halt, hängt, liest, wie sie über anderen Apps erscheint. */
+@Composable
+private fun BlasenVorschau(design: String, schema: String, hell: String, zacken: Int) {
+    val unendlich = rememberInfiniteTransition()
+    val lauf by unendlich.animateFloat(0f, 1f, infiniteRepeatable(tween(LAUF_MS, easing = LinearEasing)))
+    val drehung by unendlich.animateFloat(0f, 360f, infiniteRepeatable(tween(8_000, easing = LinearEasing)))  // wie Blase.Knopf
+    val istDunkel = dunkel(hell)
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+        for (z in listOf("arbeitet", "frage", "halt", "haengt", "liest")) {
+            BlasenBild(
+                design, Color(Aussehen.farbe(schema, z)), istDunkel, z == "liest", 40.dp, zacken = zacken,
+                lauf = { if (z == "arbeitet" && design == "kreis") lauf else null },
+                drehung = { if (z == "arbeitet" && design == "keks") drehung else 0f },
+            ) { tinte ->
+                when (z) {
+                    "frage" -> Text("?", color = tinte, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                    "haengt" -> Text("!", color = tinte, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                    "halt" -> Zeichen(tinte, abspielen = true, groesse = 14.dp)
+                    "liest" -> Auge(tinte, 16.dp)
+                    else -> Zeichen(tinte, abspielen = false, groesse = 14.dp)
+                }
+            }
+        }
+    }
+}
+
+/** Die drei Farbschemas eines Designs als Kacheln mit den Farben je Zustand. */
+@Composable
+private fun Schemen(wahl: List<String>, gewaehlt: String, waehle: (String) -> Unit) {
+    val s = MaterialTheme.colorScheme
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        for (k in wahl) {
+            val an = k == gewaehlt
+            Surface(
+                { waehle(k) }, Modifier.weight(1f), shape = RoundedCornerShape(18.dp),
+                color = if (an) s.secondaryContainer else s.surfaceContainer,
+                border = if (an) BorderStroke(2.dp, s.primary) else null,
+            ) {
+                Column(Modifier.padding(vertical = 12.dp, horizontal = 4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                        for (z in listOf("arbeitet", "frage", "halt", "haengt", "fertig"))
+                            Box(Modifier.size(12.dp).clip(RoundedCornerShape(6.dp)).background(Color(Aussehen.farbe(k, z))))
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text(stringResource(SCHEMA_NAMEN.getValue(k)), fontSize = 12.sp, maxLines = 1,
+                        color = if (an) s.onSecondaryContainer else s.onSurfaceVariant)
+                }
+            }
+        }
+    }
+}
+
+private val SCHEMA_NAMEN = mapOf(
+    "klassisch" to R.string.scheme_classic, "pastell" to R.string.scheme_pastel,
+    "kraeftig" to R.string.scheme_bold,
+)
+
+/** Dicker Regler mit − und + wie bei Essentials. fertig: nach dem Loslassen oder einem Schritt per Knopf. */
+@Composable
+private fun Regler(
+    wert: Float, bereich: ClosedFloatingPointRange<Float>, schritt: Float, weniger: String, mehr: String,
+    enabled: Boolean = true, fertig: () -> Unit = {}, setze: (Float) -> Unit,
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        IconButton({ setze((wert - schritt).coerceIn(bereich)); fertig() }, enabled = enabled) { Icon(Symbol.minus, weniger) }
+        Slider(wert, { setze(it) }, Modifier.weight(1f), enabled = enabled, valueRange = bereich, onValueChangeFinished = fertig)
+        IconButton({ setze((wert + schritt).coerceIn(bereich)); fertig() }, enabled = enabled) { Icon(Symbol.plus, mehr) }
+    }
+}
+
+/** Gerät als Strichzeichnung auf einer langsam drehenden Keks-Form, der Rand leuchtet in der Farbe des Zustands. */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun Held(zustand: String?, farbe: Color?) {
     val s = MaterialTheme.colorScheme
     val unendlich = rememberInfiniteTransition()
     val drehung by unendlich.animateFloat(0f, 360f, infiniteRepeatable(tween(40_000, easing = LinearEasing)))
     val puls by unendlich.animateFloat(1f, 0.3f, infiniteRepeatable(tween(1000), RepeatMode.Reverse))
-    val rand by animateColorAsState(randFarbe(zustand) ?: s.primary)
+    val rand by animateColorAsState(farbe ?: s.primary)
     val keks = MaterialShapes.Cookie9Sided.toShape()
     Box(Modifier.size(200.dp), contentAlignment = Alignment.Center) {
         Box(Modifier.fillMaxSize().graphicsLayer { rotationZ = drehung }.clip(keks).background(s.primaryContainer))
@@ -370,6 +581,7 @@ internal object Symbol {
     val glocke = pfad("glocke", "M6 9a6 6 0 0112 0c0 6 2 7 2 7H4s2-1 2-7M10 20a2 2 0 004 0")
     val lautsprecher = pfad("lautsprecher", "M4 9v6h4l5 4V5L8 9zM16 9a4 4 0 010 6M19 6a8 8 0 010 12")
     val mikro = pfad("mikro", "M12 3a3 3 0 013 3v6a3 3 0 01-6 0V6a3 3 0 013-3zM5 11a7 7 0 0014 0M12 18v3")
+    val blase = pfad("blase", "M12 4a8 8 0 1 1 0 16a8 8 0 1 1 0-16zM9 9.5a3 3 0 0 1 3-2")
     val kreis = pfad("kreis", "M12 3a9 9 0 1 1 0 18a9 9 0 1 1 0-18zM12 8a4 4 0 1 1 0 8a4 4 0 1 1 0-8z")
     val haken = pfad("haken", "M5 12l5 5 9-10")
     val minus = pfad("minus", "M5 12h14")

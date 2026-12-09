@@ -43,7 +43,7 @@ import org.json.JSONObject
 import java.io.File
 import java.util.Date
 
-/** Wer auf das Handy wartet, Zeiten in s. */
+/** Wer auf das Gerät wartet, Zeiten in s. */
 class Wer(val titel: String, val zweck: String, val seit: Long, val link: String?)
 
 /** Ein Lauf eines Agenten (agent-adb start … ende). zustand: laeuft, beendet, unbekannt; ergebnis: fertig, abgebrochen. */
@@ -165,7 +165,7 @@ private fun chat(c: Context, link: String) {
     if (link.startsWith("https://")) c.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
 }
 
-/** Bereich auf dem Startbildschirm: Stand, wer auf das Handy wartet, darunter die letzten Läufe. */
+/** Bereich auf dem Startbildschirm: Stand, wer auf das Gerät wartet, darunter die letzten Läufe. */
 @Composable
 internal fun VerlaufBereich(v: Verlauf?, aktiv: Boolean, alle: Boolean, alleZeigen: (Boolean) -> Unit, oeffnen: (Lauf) -> Unit) {
     val c = LocalContext.current

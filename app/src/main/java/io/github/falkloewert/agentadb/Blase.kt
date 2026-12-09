@@ -5,10 +5,16 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.SharedPreferences
+import android.animation.ValueAnimator
+import android.view.animation.DecelerateInterpolator
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.view.Gravity
 import android.view.KeyCharacterMap
@@ -34,7 +40,6 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -57,6 +62,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MotionScheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
@@ -76,21 +84,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.dropShadow
-import androidx.compose.ui.graphics.shadow.Shadow
-import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.unit.DpOffset
-import androidx.core.graphics.ColorUtils
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.ViewCompositionStrategy
@@ -112,17 +110,21 @@ import java.util.function.IntSupplier
 import kotlin.math.hypot
 
 /** Schwebende Blase, solange ein Agent arbeitet (RandDienst mit fid). Stil wie die Island von sameerasw/essentials:
- *  Keks-Form in den Farben des Hintergrundbilds, zeigt den Zustand (5…1 im Countdown, dreht sich beim Arbeiten, „?“ bei
- *  einer Frage, violett im Halt). Tippen heißt „Ich brauch das Handy“: schreibt "<fid>:pause" nach files/antwort, wie der
- *  Knopf der Meldung, die adb-Hülle hält den Agenten beim nächsten Befehl an. Im Halt aufgeklappt: Anweisung
- *  (files/anweisung), „Weiter“ (<fid>:weiter), „Abbrechen“ (<fid>:stop), Einklappen (Halt bleibt).
+ *  Design, Farbschema, Erscheinungsbild und Größe aus den Einstellungen (Aussehen.kt), zeigt den Zustand (5…1 im Countdown,
+ *  beim Arbeiten dreht sich der Keks bzw. läuft ein Bogen um den Kreis, „?“ bei einer Frage, „!“ wenn er hängt, violett im
+ *  Halt, dazu leert sich die Kante mit der Restzeit). Loslassen nahe am Rand dockt an, über den Rand hinaus wird sie zur halben
+ *  Pille (bei Frage und Halt kommt sie ganz heraus). Tippen heißt „Ich brauch das Gerät“: schreibt "<fid>:pause" nach files/antwort, wie der
+ *  Knopf der Meldung, die adb-Hülle hält den Agenten beim nächsten Befehl an. Im Halt aufgeklappt: Nachricht
+ *  (files/anweisung), Auswahl Fortsetzen/Stoppen und ein Knopf, der sie mit der Nachricht schickt (<fid>:weiter bzw.
+ *  <fid>:stop), Einklappen (Halt bleibt, dazu die Meldung „Agent pausiert · noch n min“). Nach 10 min Halt stoppt die
+ *  Blase den Agenten selbst (<fid>:stop).
  *  Anruf (auch Video- und Internet-Anrufe, AudioManager-Modus) und Bildschirm aus halten von selbst an, eingeklappt, damit
  *  der Anruf frei bleibt. Eingeklappt im Halt heißt ▶ direkt „Weiter“, das Feld öffnet nur der eigene Tipp des Nutzers auf die Blase.
  *  Tipps des Agenten (`input tap`: Geräte-ID -1, „Virtual“) halten nicht an.
  *  Finger des Nutzers anderswo (ACTION_OUTSIDE mit echter Geräte-ID; der Druck
  *  kommt bei fremden Fenstern als 0): Zeit nach files/finger, die adb-Hülle wartet bis 5 s danach und lässt den Agenten
  *  den Bildschirm prüfen. Die Blase zeigt 2 s ein Tipp-Zeichen, dann 3…1.
- *  Frage (agent-adb ask, Text per --es frage): Sprechblase mit Weiter, Brauch Handy, Abbrechen. Während einer
+ *  Frage (agent-adb ask, Text per --es frage): Sprechblase mit Weiter, Brauch Gerät, Agent stoppen. Während einer
  *  Ansage wächst der Keks mit der Lautstärke (das Zeichen nicht) (Pegel aus der WAV-Datei, RandDienst.pegel).
  *  Fokus (Tastatur) nur, solange der Nutzer ins Textfeld tippt: sonst kämen Zurück-Taste und Eingaben der App darunter nicht an. */
 class Blase(private val c: Context, private val melden: Consumer<String>) : LifecycleOwner, SavedStateRegistryOwner {
@@ -130,7 +132,7 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
     private val wm = c.getSystemService(WindowManager::class.java)
     private val audio = c.getSystemService(AudioManager::class.java)
     private val dp = c.resources.displayMetrics.density
-    private var x = c.resources.displayMetrics.widthPixels - px(84)
+    private var x = c.resources.displayMetrics.widthPixels - px(Aussehen.groesse(c.getSharedPreferences("einstellungen", Context.MODE_PRIVATE)) + 2 * RAND)
     private var y = c.resources.displayMetrics.heightPixels / 3
     private var da = false
 
@@ -153,6 +155,38 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
     var wartet by mutableStateOf(false)
     private var gross by mutableStateOf(false) // Fenster bildschirmfüllend: aufgeklappt oder Zuklappen läuft noch
     private var anweisung by mutableStateOf("") // überlebt Einklappen durch Tippen daneben
+    private var versteckt by mutableStateOf(0) // -1/1: als halbe Pille am linken/rechten Rand, 0 = ganz
+    private val halb get() = if (zustand == "frage" || halt) 0 else versteckt // Frage und Halt kommen ganz heraus
+
+    // Aussehen (Einstellungen „einstellungen“, Aussehen.kt): ändert sich sofort, auch mitten im Lauf
+    private val ein = c.getSharedPreferences("einstellungen", Context.MODE_PRIVATE)
+    private var design by mutableStateOf(Aussehen.design(ein))
+    private var schema by mutableStateOf(Aussehen.schema(ein))
+    private var hell by mutableStateOf(Aussehen.hell(ein))
+    private var groesse by mutableIntStateOf(Aussehen.groesse(ein))
+    private var zacken by mutableIntStateOf(Aussehen.zacken(ein))
+    private val neu = SharedPreferences.OnSharedPreferenceChangeListener { e, _ -> // Feld: Android hält den Hörer nur schwach
+        design = Aussehen.design(e); schema = Aussehen.schema(e); hell = Aussehen.hell(e); zacken = Aussehen.zacken(e)
+        if (groesse != Aussehen.groesse(e)) {
+            val rechts = x >= c.resources.displayMetrics.widthPixels - breite() // rechts angedockt: bleibt am Rand
+            groesse = Aussehen.groesse(e)
+            if (rechts) x = c.resources.displayMetrics.widthPixels - breite()
+            if (da) lage()
+        }
+    }
+    private var stoppen by mutableStateOf(false) // Auswahl in der Pause-Karte: Stoppen statt Fortsetzen
+    private val uhr = Handler(Looper.getMainLooper())
+    private var haltSeit = 0L // elapsedRealtime, Beginn des Halts
+    private var gemeldet = false // die Meldung „Agent pausiert“ steht
+    private val tick = object : Runnable { // jede Minute: Meldung nachführen, nach PAUSE_MAX stoppen
+        override fun run() {
+            if (!halt) return
+            val rest = restMin()
+            if (rest <= 0) { if (!ablauf()) uhr.postDelayed(this, 10_000); return } // Speicher nicht bereit: gleich nochmal
+            if (gemeldet) Meldung.pause(c, fid, rest, Meldung.NACHFUEHREN)
+            uhr.postDelayed(this, 60_000 - (SystemClock.elapsedRealtime() - haltSeit) % 60_000)
+        }
+    }
 
     private val registry = LifecycleRegistry(this)
     private val gespeichert = SavedStateRegistryController.create(this)
@@ -202,13 +236,19 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
         view.vorher = Ziehen()
     }
 
+    /** Test aus den Einstellungen: zeigt, was eine Berührung außerhalb der Blase auslöst. */
+    fun beruehrt() { fingerSeit = SystemClock.elapsedRealtime() }
+
     /** Zustand vom RandDienst (liest, arbeitet, gleich, frage, leerlauf, haengt, halt). */
     fun zeige(z: String) {
         if (z == "gleich" && zustand != "gleich") gleichSeit = SystemClock.elapsedRealtime()
         if (z != "halt") { grund = null; wartet = false }
-        // leerlauf/haengt: der Agent arbeitet ohne Handy, „Weiter“ darf ihn nicht als arbeitend zeigen
+        // leerlauf/haengt: der Agent arbeitet ohne Gerät, „Weiter“ darf ihn nicht als arbeitend zeigen
         if (z == "halt" && !halt) vorHalt = if (zustand.matches(Regex("liest|leerlauf|haengt"))) zustand else "arbeitet"
-        if (z == "halt" && !halt) offen = grund == null // Anruf: eingeklappt, sonst verdeckt das Feld den Anruf
+        // Anruf: eingeklappt, sonst verdeckt das Feld den Anruf. Aus der Frage („Brauch Gerät“): eingeklappt, der Nutzer will das Gerät
+        if (z == "halt" && !halt) offen = grund == null && zustand != "frage"
+        if (z == "halt" && !halt) haltBeginnt(meldenLeise = !offen)
+        if (z != "halt") haltEndet()
         if (z == "frage") { frageText = frage; offen = frage != null }
         else {
             if (zustand == "frage") frageText = null
@@ -220,6 +260,8 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
         lage()
         if (Build.VERSION.SDK_INT >= 31 && !da) audio.addOnModeChangedListener(c.mainExecutor, anruf)
         if (!da) c.registerReceiver(aus, IntentFilter(Intent.ACTION_SCREEN_OFF))
+        if (!da) neu.onSharedPreferenceChanged(ein, null) // seit weg() kann sich das Aussehen geändert haben
+        if (!da) ein.registerOnSharedPreferenceChangeListener(neu)
         da = true
         pruefeAnruf()
     }
@@ -230,9 +272,12 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
     }
 
     fun weg() {
+        haltEndet()
         if (!da) return
         if (Build.VERSION.SDK_INT >= 31) audio.removeOnModeChangedListener(anruf)
         c.unregisterReceiver(aus)
+        ein.unregisterOnSharedPreferenceChangeListener(neu)
+        andocken?.cancel()
         wm.removeView(view)
         if (karteDa) wm.removeView(karte)
         karteDa = false
@@ -248,7 +293,7 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
     }
 
     private fun vonSelbst(warum: String) {
-        if (halt || fid == null || zustand == "liest") return // beim Lesen darf der Nutzer das Handy weglegen oder telefonieren
+        if (halt || fid == null || zustand == "liest") return // beim Lesen darf der Nutzer das Gerät weglegen oder telefonieren
         grund = warum
         if (schreibe("antwort", "$fid:pause")) melden.accept("halt")
     }
@@ -265,12 +310,44 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
     private fun lage() {
         val t0 = SystemClock.uptimeMillis()
         if (offen) gross = true
-        p.x = x; p.y = y
+        fenster()
         if (da) wm.updateViewLayout(view, p) else wm.addView(view, p)
         if (gross && !karteDa) wm.addView(karte, pk) else if (!gross && karteDa) wm.removeView(karte)
         val wechsel = gross != karteDa || !da
         karteDa = gross
         if (wechsel) RandDienst.log("lage blase=${if (da) "da" else "neu"} karte=${if (gross) "da" else "weg"} offen=$offen dauer=${SystemClock.uptimeMillis() - t0}ms")
+    }
+
+    /** Fensterbreite der ganzen Blase: Größe plus 20 dp Schattenrand je Seite (Knopf), reicht auch, wenn sie beim Sprechen wächst. */
+    private fun breite() = px(groesse + 2 * RAND)
+
+    /** Lage aus x, y und halb. Halbe Pille rechts hängt am rechten Rand (Gravity END): wechselt die Breite, bleibt sie dort. */
+    private fun fenster() {
+        val h = halb
+        p.gravity = Gravity.TOP or if (h > 0) Gravity.END else Gravity.START
+        p.x = if (h != 0) 0 else when (versteckt) { // versteckt, aber gerade ganz heraus: an derselben Seite
+            1 -> c.resources.displayMetrics.widthPixels - breite()
+            -1 -> 0
+            else -> x
+        }
+        p.y = y
+    }
+
+    private var andocken: ValueAnimator? = null
+
+    /** Nach dem Ziehen: als halbe Pille (schon beim Ziehen entschieden) bleibt sie am Rand, sonst zieht sie ein Magnet an den
+     *  nächsten Rand, ganz sichtbar (gleitet hin, Höhe bleibt). x darf beim Ziehen über den Bildschirm hinaus gehen. */
+    private fun loslassen() {
+        val w = c.resources.displayMetrics.widthPixels
+        y = y.coerceIn(0, c.resources.displayMetrics.heightPixels - breite())
+        val ziel = if (versteckt < 0 || versteckt == 0 && x + breite() / 2 < w / 2) 0 else w - breite()
+        if (versteckt != 0) { x = ziel; RandDienst.log("blase halb ${if (versteckt < 0) "links" else "rechts"}"); lage(); return }
+        andocken = ValueAnimator.ofInt(x, ziel).apply {
+            duration = 220
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { x = it.animatedValue as Int; if (da) lage() }
+            start()
+        }
     }
 
     private fun fokus(an: Boolean) {
@@ -296,10 +373,56 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
 
     private fun weiter(): Boolean {
         if (!schreibe("antwort", "$fid:weiter")) return false
-        fokus(false)
-        // Zurück, wo er vor dem Halt war (Auge, Leerlauf, Hängt). Hat er inzwischen gewartet, macht er jetzt am Handy weiter.
-        melden.accept(if (wartet && vorHalt != "liest") "arbeitet" else vorHalt)
+        nachHalt()
         return true
+    }
+
+    /** Zurück, wo er vor dem Halt war (Auge, Leerlauf, Hängt). Hat er inzwischen gewartet, macht er jetzt am Gerät weiter. */
+    private fun nachHalt() {
+        fokus(false)
+        melden.accept(if (wartet && vorHalt != "liest") "arbeitet" else vorHalt)
+    }
+
+    /** Stoppen aus der Karte oder nach Ablauf: die Nachricht im Feld geht mit, agent-adb gibt sie aus. */
+    private fun stop(grund: String = "aus"): Boolean {
+        if (anweisung.isNotBlank()) schreibe("anweisung", anweisung.trim())
+        if (!schreibe("antwort", "$fid:stop")) return false
+        anweisung = ""
+        melden.accept(grund)
+        return true
+    }
+
+    /** Längste Pause; im Test 20 s, damit man den Ablauf sieht. */
+    private val pauseMax get() = if (RandDienst.blasentest) 20_000L else PAUSE_MAX
+    private fun restMin() = ((pauseMax - (SystemClock.elapsedRealtime() - haltSeit) + 59_999) / 60_000).toInt()
+
+    private fun haltBeginnt(meldenLeise: Boolean) {
+        aktiv = this
+        haltSeit = SystemClock.elapsedRealtime()
+        stoppen = false
+        uhr.removeCallbacks(tick)
+        uhr.postDelayed(tick, minOf(60_000, pauseMax))
+        if (meldenLeise) { Meldung.pause(c, fid, restMin(), Meldung.LEISE); gemeldet = true } // Anruf, Bildschirm aus: nur in die Leiste
+    }
+
+    private fun haltEndet() {
+        uhr.removeCallbacks(tick)
+        if (gemeldet) Meldung.weg(c)
+        gemeldet = false
+        if (aktiv === this) aktiv = null
+    }
+
+    // ponytail: agent-adb hört nur „stop“, nicht warum; die Ablauf-Grenze steht in seiner Hilfe, nachbessern, wenn der Agent nachfragt
+    // RandDienst meldet still, warum die Blase weg ist: der Nutzer war ja nicht da und will nicht gestört werden
+    private fun ablauf(): Boolean { RandDienst.log("halt abgelaufen"); return stop("abgelaufen") }
+
+    /** Knopf der Meldung „Agent pausiert“ (Antwort.java hat files/antwort schon geschrieben). */
+    private fun ausMeldung(a: String) {
+        if (!halt || fid == null) return
+        RandDienst.log("meldung knopf $a")
+        if (a != "$fid:weiter" && a != "$fid:stop") return
+        if (anweisung.isNotBlank() && schreibe("anweisung", anweisung.trim())) anweisung = "" // auch hier geht der Text mit
+        if (a == "$fid:weiter") nachHalt() else melden.accept("aus")
     }
 
     private fun px(d: Int) = Math.round(d * dp)
@@ -312,12 +435,14 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
         private var py0 = 0
         private var zieht = false
         private var agent = false
+        private var magnet = false // die Berührung hat das Gleiten an den Rand unterbrochen
 
         override fun invoke(e: MotionEvent): Boolean {
             if (e.actionMasked == MotionEvent.ACTION_OUTSIDE) {
-                // Kommt einmal je Geste (erster Finger), auch beim Wischen nur am Anfang. Bei Halt, Frage und Lesen darf der Nutzer tippen
+                // Kommt einmal je Geste (erster Finger), auch beim Wischen nur am Anfang. Bei Halt, Frage und Lesen darf der Nutzer tippen.
+                // Im Test zählt das Einstellen in der App nicht, sonst verdeckt das Tipp-Zeichen den gewählten Zustand
                 RandDienst.log("finger daneben geraet=${e.deviceId}")
-                if (e.deviceId != KeyCharacterMap.VIRTUAL_KEYBOARD && !halt && zustand != "frage" && zustand != "liest" && schreibe("finger", "${System.currentTimeMillis() / 1000.0}"))
+                if (e.deviceId != KeyCharacterMap.VIRTUAL_KEYBOARD && !RandDienst.blasentest && !halt && zustand != "frage" && zustand != "liest" && schreibe("finger", "${System.currentTimeMillis() / 1000.0}"))
                     fingerSeit = SystemClock.elapsedRealtime()
                 return false // kein fokus(false): offen liegt das Kartenfenster über allem, Tipps aufs Textfeld kämen hier auch an
             }
@@ -327,21 +452,47 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
                     agent = e.deviceId == KeyCharacterMap.VIRTUAL_KEYBOARD // von adb eingeschleust
                     RandDienst.log("tipp ab x=${e.rawX.toInt()} y=${e.rawY.toInt()} geraet=${e.deviceId} zustand=$zustand")
                     schreibe("beruehrung", "geraet=${e.deviceId} name=${e.device?.name?.replace(' ', '_') ?: "-"} druck=${e.pressure}\n")
-                    startX = e.rawX; startY = e.rawY; px0 = p.x; py0 = p.y; zieht = false
+                    magnet = andocken?.isRunning == true
+                    andocken?.cancel()
+                    // Halbe Pille: gedacht steckt die Blase ein Stück im Rand, ein Viertel nach innen gezogen ist sie ganz. Im Halt
+                    // oder bei einer Frage ist sie ganz sichtbar am Rand: dort beginnt das Ziehen ohne Totzone
+                    val w = c.resources.displayMetrics.widthPixels
+                    val g4 = if (halb != 0) px(groesse) / 4 else 0
+                    px0 = when (versteckt) { 1 -> w - breite() + g4; -1 -> -g4; else -> x }
+                    startX = e.rawX; startY = e.rawY; py0 = y; zieht = false
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = e.rawX - startX
                     val dy = e.rawY - startY
                     if (agent || !zieht && hypot(dx, dy) < 10 * dp) return true
+                    if (!zieht && halb == 0) versteckt = 0 // im Halt ganz heraus: jedes Ziehen löst sie
                     zieht = true
-                    x = px0 + Math.round(dx); y = py0 + Math.round(dy)
-                    p.x = x; p.y = y
+                    x = px0 + Math.round(dx)
+                    y = py0 + Math.round(dy)
+                    // Schon beim Ziehen zeigen, was beim Loslassen passiert: über den Rand hinaus wird sie zur halben Pille, zurück
+                    // ganz im Bild wieder ganz. Der Abstand dazwischen verhindert Flackern; entlang des Rands bleibt sie halb
+                    val w = c.resources.displayMetrics.widthPixels
+                    val links = x + px(RAND)
+                    val rechts = x + breite() - px(RAND)
+                    val g4 = px(groesse) / 4
+                    val vorher = versteckt
+                    versteckt = when {
+                        versteckt == 0 && links < -g4 -> -1
+                        versteckt == 0 && rechts > w + g4 -> 1
+                        versteckt < 0 && x >= 0 || versteckt > 0 && x <= w - breite() -> 0 // genau an der Ruhelage am Rand: kein Sprung
+                        else -> versteckt
+                    }
+                    if (versteckt != vorher) RandDienst.log("blase ${if (versteckt == 0) "ganz" else "halb"} beim ziehen")
+                    fenster()
                     wm.updateViewLayout(view, p)
                 }
+                MotionEvent.ACTION_CANCEL -> if (zieht || magnet) { zieht = false; loslassen() } // Systemgeste: nicht jenseits des Rands liegen lassen
                 MotionEvent.ACTION_UP -> {
                     // ponytail: ein Tipp des Agenten auf die Blase geht verloren, kommt nicht zur App darunter
                     RandDienst.log("tipp auf ${if (zieht) "gezogen" else if (agent && !halt) "agent" else "blase"}")
-                    if (zieht || agent && !halt) return true
+                    if (zieht) { loslassen(); return true }
+                    if (magnet) loslassen() // Tipp mitten im Gleiten: trotzdem an den Rand
+                    if (agent && !halt) return true
                     if (halt) weiter() // eingeklappt im Halt: ▶ heißt einfach weiter (nach Anruf, Bildschirm aus)
                     else if (frageText != null) { offen = true; lage() } // eingeklappte Frage wieder aufklappen
                     else if (schreibe("antwort", "$fid:pause")) melden.accept("halt")
@@ -351,7 +502,11 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
         }
     }
 
-    private fun zu() { RandDienst.log("zuklappen"); offen = false; fokus(false); lage() }
+    private fun zu() {
+        RandDienst.log("zuklappen")
+        offen = false; fokus(false); lage()
+        if (halt) { Meldung.pause(c, fid, restMin(), Meldung.LAUT); gemeldet = true } // klappt oben auf: Pause hält, Restzeit
+    }
 
     @Composable
     private fun Inhalt() = Knopf()
@@ -369,8 +524,9 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
         }
         LaunchedEffect(offen) { withFrameMillis { }; RandDienst.log("karte erstes bild offen=$offen") } // Tipp bis Reaktion
         val dunkel by t.animateFloat(label = "dunkel") { if (it) 0.3f else 0f }
-        val breite = c.resources.displayMetrics.widthPixels.toFloat()
-        val herkunft = TransformOrigin(((x + px(42)) / breite).coerceIn(0f, 1f), 0f) // Karte wächst aus der Blase
+        val bild = c.resources.displayMetrics.widthPixels.toFloat()
+        val links = when (versteckt) { 1 -> bild - breite(); -1 -> 0f; else -> x.toFloat() } // auch beim Zuklappen, wenn sie schon wieder halb ist
+        val herkunft = TransformOrigin(((links + breite() / 2f) / bild).coerceIn(0f, 1f), 0f) // Karte wächst aus der Blase
         Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = dunkel)).pointerInput(Unit) { detectTapGestures { zu() } }) {
             t.AnimatedVisibility({ it }, Modifier.padding(top = 140.dp),
                 enter = fadeIn() + scaleIn(initialScale = 0.6f, transformOrigin = herkunft),
@@ -381,27 +537,31 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
         }
     }
 
-    /** Eingeklappt: Keks mit Zeichen für den Zustand. */
-    @OptIn(ExperimentalMaterial3ExpressiveApi::class)
+    /** Eingeklappt: Blase im gewählten Design (Aussehen.kt) mit Zeichen für den Zustand. */
     @Composable
     private fun Knopf() {
-        val s = MaterialTheme.colorScheme
         val unendlich = rememberInfiniteTransition(label = "dreh")
         val drehung by unendlich.animateFloat(0f, 360f, infiniteRepeatable(tween(8_000, easing = LinearEasing)), label = "dreh")
-        val (hinter, zeichen) = when (zustand) {
-            "halt" -> Color(0xFFB388FF) to Color(0xFF21005D)
-            "frage" -> Color(0xFFFFB74D) to Color(0xFF3E2000) // fest orange, unterscheidbar vom violetten Halt
-            "haengt" -> s.error to s.onError
-            "liest" -> s.surfaceContainerHigh to s.outline // grau: Agent liest nur, der Nutzer darf weitermachen
-            else -> s.surfaceContainerHigh to s.primary // wie die Karte
-        }
-        val farbe by animateColorAsState(hinter, label = "farbe")
+        val lauf by unendlich.animateFloat(0f, 1f, infiniteRepeatable(tween(LAUF_MS, easing = LinearEasing)), label = "lauf")
+        val farbe by animateColorAsState(Color(Aussehen.farbe(schema, zustand)), label = "farbe") // wie der Rand
         LaunchedEffect(zustand) { withFrameMillis { }; RandDienst.log("blase zeigt $zustand") }
         var rest by remember { mutableIntStateOf(5) }
+        var fuell by remember { mutableFloatStateOf(0f) } // Countdown füllt die Kante
         LaunchedEffect(zustand, gleichSeit) {
             while (zustand == "gleich") {
-                rest = (5 - (SystemClock.elapsedRealtime() - gleichSeit) / 1000).toInt().coerceIn(1, 5)
-                delay(200)
+                val ms = SystemClock.elapsedRealtime() - gleichSeit
+                rest = (5 - ms / 1000).toInt().coerceIn(1, 5)
+                fuell = (ms / 5000f).coerceIn(0f, 1f)
+                if (ms < 5000) withFrameMillis { } else delay(200)
+            }
+        }
+        // Restzeit im Halt leert die Kante (von oben im Uhrzeigersinn, beim Keks entlang der Zacken). Bei 10 min wandert das Ende
+        // nur 0,3 dp je Sekunde: einmal je Sekunde neu zeichnen reicht. Im Test (20 s) flüssig, sonst springt sie sichtbar
+        var haltRest by remember { mutableFloatStateOf(1f) }
+        LaunchedEffect(zustand) {
+            while (zustand == "halt") {
+                haltRest = (1f - (SystemClock.elapsedRealtime() - haltSeit) / pauseMax.toFloat()).coerceIn(0f, 1f)
+                if (RandDienst.blasentest) withFrameMillis { } else delay(1000)
             }
         }
         // Nach einer Berührung des Nutzers: 2 s Tipp-Zeichen (springt beim Weitertippen nicht hin und her), dann 3…1, 0 = vorbei
@@ -414,54 +574,39 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
                 delay(100)
             }
         }
-        var groesse by remember { mutableFloatStateOf(1f) }
+        var wachsen by remember { mutableFloatStateOf(1f) }
         LaunchedEffect(stimme) {
-            val (pegel, position) = stimme ?: run { groesse = 1f; return@LaunchedEffect }
+            val (pegel, position) = stimme ?: run { wachsen = 1f; return@LaunchedEffect }
             while (true) withFrameMillis {
                 val ziel = 1f + 0.3f * pegel[(position.asInt / 40).coerceIn(0, pegel.size - 1)]
-                groesse += (ziel - groesse) * 0.35f // geglättet, sonst zittert sie
+                wachsen += (ziel - wachsen) * 0.35f // geglättet, sonst zittert sie
             }
         }
-        val keks = MaterialShapes.Cookie9Sided.toShape()
         val tippt = finger != 0 && zustand.matches(Regex("arbeitet|gleich|leerlauf|haengt"))
-        // Rand: Blasenfarbe eine Stufe heller; den hellen Untergrund trägt der kräftige Schatten
-        val hsl = FloatArray(3).also { ColorUtils.colorToHSL(farbe.toArgb(), it) }
-        val rand = Color(ColorUtils.HSLToColor(hsl.also { it[2] = (it[2] + 0.16f).coerceAtMost(1f) }))
-        Box(Modifier.padding(14.dp).size(56.dp), contentAlignment = Alignment.Center) { // 14 dp: Platz für den Schatten im Fenster
-            val dreht = zustand == "arbeitet" || zustand == "gleich"
-            // Nur der Keks wächst mit der Stimme, das Zeichen bleibt ruhig
-            Box(Modifier.fillMaxSize().graphicsLayer { rotationZ = if (dreht) drehung else 0f; scaleX = groesse; scaleY = groesse
-                    alpha = if (zustand == "liest") 0.7f else 1f }
-                .dropShadow(keks, Shadow(7.dp, Color.Black, offset = DpOffset(0.dp, 4.dp), alpha = 0.55f))
-                .dropShadow(keks, Shadow(7.dp, Color.Black, alpha = 0.35f))
-                .clip(keks).background(farbe).border(3.dp, rand, keks))
-            when {
-                tippt && finger < 0 -> Tippen(zeichen)
-                tippt -> Text("$finger", color = zeichen, fontSize = 24.sp, fontWeight = FontWeight.Bold)
-                zustand == "gleich" -> Text("$rest", color = zeichen, fontSize = 24.sp, fontWeight = FontWeight.Bold)
-                zustand == "frage" -> Text("?", color = zeichen, fontSize = 26.sp, fontWeight = FontWeight.Bold)
-                zustand == "halt" -> Zeichen(zeichen, abspielen = true)
-                zustand == "liest" -> Auge(zeichen)
-                else -> Zeichen(zeichen, abspielen = false)
+        val dreht = (zustand == "arbeitet" || zustand == "gleich") && design == "keks"
+        val h = halb
+        val m = groesse / 56f // Zeichen wachsen mit der Blase
+        // RAND: Platz für den Schatten im Fenster, auch beim Wachsen mit der Stimme (1,3fach); die halbe Pille liegt am Rand an
+        Box(Modifier.padding(start = if (h < 0) 0.dp else RAND.dp, end = if (h > 0) 0.dp else RAND.dp, top = RAND.dp, bottom = RAND.dp)) {
+            // Nur der Körper wächst mit der Stimme, das Zeichen bleibt ruhig
+            BlasenBild(
+                design, farbe, dunkel(hell), zustand == "liest", groesse.dp, zacken = zacken, halb = h,
+                // Der Keks dreht sich beim Arbeiten, seine Kante zeigt nur den Timer im Halt; der Kreis zeigt alles am Bogen
+                lauf = { if (zustand == "arbeitet" && design == "kreis") lauf else null },
+                fuell = { when (zustand) { "gleich" -> if (design == "kreis") fuell else null; "halt" -> haltRest; else -> null } },
+                drehung = { if (dreht) drehung else 0f }, skala = { wachsen }, // als Pille drehen die Zacken weiter
+            ) { tinte ->
+                when {
+                    tippt && finger < 0 -> Tippen(tinte, (24 * m).dp)
+                    tippt -> Text("$finger", color = tinte, fontSize = (24 * m).sp, fontWeight = FontWeight.Bold)
+                    zustand == "gleich" -> Text("$rest", color = tinte, fontSize = (24 * m).sp, fontWeight = FontWeight.Bold)
+                    zustand == "frage" -> Text("?", color = tinte, fontSize = (26 * m).sp, fontWeight = FontWeight.Bold)
+                    zustand == "haengt" -> Text("!", color = tinte, fontSize = (26 * m).sp, fontWeight = FontWeight.Bold)
+                    zustand == "halt" -> Zeichen(tinte, abspielen = true, groesse = (20 * m).dp)
+                    zustand == "liest" -> Auge(tinte, (22 * m).dp)
+                    else -> Zeichen(tinte, abspielen = false, groesse = (20 * m).dp)
+                }
             }
-        }
-    }
-
-    /** Lese-Zeichen: Auge, der Agent schaut nur zu. */
-    @Composable
-    private fun Auge(farbe: Color) {
-        Canvas(Modifier.size(22.dp)) {
-            drawOval(farbe, Offset(0f, size.height * 0.22f), Size(size.width, size.height * 0.56f), style = Stroke(2.dp.toPx()))
-            drawCircle(farbe, size.minDimension * 0.17f)
-        }
-    }
-
-    /** Tipp-Zeichen: Punkt mit Ring, wie ein Finger auf dem Glas. */
-    @Composable
-    private fun Tippen(farbe: Color) {
-        Canvas(Modifier.size(24.dp)) {
-            drawCircle(farbe, size.minDimension * 0.2f)
-            drawCircle(farbe.copy(alpha = 0.6f), size.minDimension * 0.42f, style = Stroke(2.dp.toPx()))
         }
     }
 
@@ -472,7 +617,7 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
         val s = MaterialTheme.colorScheme
         fun antwort(a: String, z: String) {
             RandDienst.log("knopf frage $a text=${anweisung.isNotBlank()}")
-            if (a == "ok" && anweisung.isNotBlank()) schreibe("anweisung", anweisung.trim()) // agent-adb ask gibt sie aus
+            if (a != "pause" && anweisung.isNotBlank()) schreibe("anweisung", anweisung.trim()) // agent-adb ask gibt sie aus, auch beim Stoppen
             if (!schreibe("antwort", "$fid:$a")) return
             anweisung = ""
             offen = false
@@ -484,8 +629,8 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
         ) {
             Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Box(Modifier.size(40.dp).clip(MaterialShapes.Cookie9Sided.toShape()).background(Color(0xFFFFB74D)),
-                        contentAlignment = Alignment.Center) { Text("?", color = Color(0xFF3E2000), fontSize = 20.sp, fontWeight = FontWeight.Bold) }
+                    Box(Modifier.size(40.dp).clip(MaterialShapes.Cookie9Sided.toShape()).background(Color(Aussehen.farbe(schema, "frage"))),
+                        contentAlignment = Alignment.Center) { Text("?", color = tinte(Color(Aussehen.farbe(schema, "frage"))), fontSize = 20.sp, fontWeight = FontWeight.Bold) }
                     Text(stringResource(R.string.question_title), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     FilledTonalIconButton(onClick = { zu() }) {
                         Canvas(Modifier.size(14.dp)) { // Pfeil nach unten: einklappen, Frage bleibt
@@ -496,10 +641,10 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
                 }
                 Text(frageText ?: "", style = MaterialTheme.typography.bodyLarge)
                 Eingabe(stringResource(R.string.answer_hint))
-                val rand = PaddingValues(horizontal = 6.dp, vertical = 10.dp) // drei Knöpfe nebeneinander: „Abbrechen“ in einer Zeile
+                val rand = PaddingValues(horizontal = 6.dp, vertical = 10.dp) // drei Knöpfe nebeneinander: „Agent stoppen“ in einer Zeile
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = { antwort("stop", "aus") }, Modifier.weight(1f), contentPadding = rand,
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = s.error)) { Text(stringResource(R.string.cancel), maxLines = 1) }
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = s.error)) { Text(stringResource(R.string.stop_agent), maxLines = 1) }
                     OutlinedButton(onClick = { antwort("pause", "halt") }, Modifier.weight(1f), contentPadding = rand) { Text(stringResource(R.string.need_phone), maxLines = 1) }
                     Button(onClick = { antwort("ok", "arbeitet") }, Modifier.weight(1f), contentPadding = rand) {
                         Text(stringResource(if (anweisung.isBlank()) R.string.continue_ else R.string.send), maxLines = 1)
@@ -523,26 +668,6 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
         }
     }
 
-    /** Pause (zwei Balken) oder Weiter (Dreieck), gezeichnet wie die Symbole in Start.kt. */
-    @Composable
-    private fun Zeichen(farbe: Color, abspielen: Boolean) {
-        Canvas(Modifier.size(20.dp)) {
-            if (abspielen) {
-                val pfad = Path().apply {
-                    moveTo(size.width * 0.22f, size.height * 0.1f)
-                    lineTo(size.width * 0.9f, size.height * 0.5f)
-                    lineTo(size.width * 0.22f, size.height * 0.9f)
-                    close()
-                }
-                drawPath(pfad, farbe)
-            } else {
-                val b = size.width * 0.28f
-                for (links in listOf(size.width * 0.14f, size.width * 0.58f))
-                    drawRoundRect(farbe, Offset(links, size.height * 0.08f), Size(b, size.height * 0.84f), CornerRadius(b / 2))
-            }
-        }
-    }
-
     /** Aufgeklappt im Halt: Karte wie bei Essentials. */
     @OptIn(ExperimentalMaterial3ExpressiveApi::class)
     @Composable
@@ -556,8 +681,8 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
         ) {
             Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Box(Modifier.size(40.dp).clip(MaterialShapes.Cookie9Sided.toShape()).background(Color(0xFFB388FF)),
-                        contentAlignment = Alignment.Center) { Zeichen(Color(0xFF21005D), abspielen = false) }
+                    Box(Modifier.size(40.dp).clip(MaterialShapes.Cookie9Sided.toShape()).background(Color(Aussehen.farbe(schema, "halt"))),
+                        contentAlignment = Alignment.Center) { Zeichen(tinte(Color(Aussehen.farbe(schema, "halt"))), abspielen = false) }
                     Text(stringResource(R.string.paused_title), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     FilledTonalIconButton(onClick = { zu() }) {
                         Canvas(Modifier.size(14.dp)) { // Pfeil nach unten: einklappen
@@ -589,19 +714,38 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
                     stringResource(lage) + stringResource(R.string.pause_explain),
                     style = MaterialTheme.typography.bodyMedium, color = s.onSurfaceVariant)
                 Eingabe(stringResource(R.string.instruction_hint), fokusAnfrage)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(
-                        onClick = { RandDienst.log("knopf halt stop"); if (schreibe("antwort", "$fid:stop")) melden.accept("aus") },
-                        modifier = Modifier.weight(1f), colors = ButtonDefaults.outlinedButtonColors(contentColor = s.error),
-                    ) { Text(stringResource(R.string.cancel)) }
-                    Button(onClick = {
-                        RandDienst.log("knopf halt weiter text=${anweisung.isNotBlank()}")
-                        if (anweisung.isNotBlank()) schreibe("anweisung", anweisung.trim())
+                // Erst wählen, dann ein Knopf, der die Nachricht mitnimmt: Stoppen braucht zwei Tipps, Fortsetzen einen
+                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                    listOf(false to R.string.seg_resume, true to R.string.seg_stop).forEachIndexed { i, (stop, text) ->
+                        SegmentedButton(stoppen == stop, { stoppen = stop }, SegmentedButtonDefaults.itemShape(i, 2)) { Text(stringResource(text), maxLines = 1) }
+                    }
+                }
+                val text = anweisung.isNotBlank()
+                Button(onClick = {
+                    RandDienst.log("knopf halt ${if (stoppen) "stop" else "weiter"} text=$text")
+                    if (stoppen) stop()
+                    else {
+                        if (text) schreibe("anweisung", anweisung.trim())
                         if (weiter()) anweisung = ""
-                    }, modifier = Modifier.weight(1f)) { Text(stringResource(R.string.continue_)) }
+                    }
+                }, Modifier.fillMaxWidth(), colors = if (stoppen) ButtonDefaults.buttonColors(s.error, s.onError) else ButtonDefaults.buttonColors()) {
+                    Text(stringResource(when {
+                        stoppen && text -> R.string.send_stop
+                        stoppen -> R.string.stop_agent
+                        text -> R.string.send_resume
+                        else -> R.string.resume_agent
+                    }), maxLines = 1)
                 }
             }
         }
+    }
+
+    companion object {
+        private const val RAND = 20 // dp um die Blase im Fenster
+        const val PAUSE_MAX = 10 * 60_000L // länger hält niemand an: dann stoppt der Agent, später neu starten
+        private var aktiv: Blase? = null // für Antwort.java: Knöpfe der Meldung „Agent pausiert“
+        @JvmStatic fun ausMeldung(antwort: String) = aktiv?.ausMeldung(antwort)
+        @JvmStatic fun imHalt() = aktiv != null
     }
 }
 
@@ -623,4 +767,11 @@ private fun Thema(inhalt: @Composable () -> Unit) {
 private class Huelle(c: Context) : FrameLayout(c) {
     var vorher: ((MotionEvent) -> Boolean)? = null
     override fun dispatchTouchEvent(e: MotionEvent) = vorher?.invoke(e) == true || super.dispatchTouchEvent(e)
+
+    // Am Bildschirmrand nähme sich sonst die Zurück-Geste jedes waagerechte Ziehen (ACTION_CANCEL): die halbe Pille liegt
+    // ganz in ihrer Zone und ließe sich nur senkrecht schieben, also nie wieder herausziehen
+    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+        super.onLayout(changed, l, t, r, b)
+        if (changed) systemGestureExclusionRects = listOf(Rect(0, 0, r - l, b - t))
+    }
 }
