@@ -1,0 +1,11 @@
+{
+  "description": "Turn Wi-Fi off in Settings (stops at step 3 if it is already off). Warning: adb over Wi-Fi drops with it.",
+  "manufacturer": ["Google"],
+  "package": "com.android.settings",
+  "steps": [
+    {"start": {"action": "android.settings.WIFI_SETTINGS"}},
+    {"wait": {"id": "switchWidget"}, "max_s": 5},
+    {"tap": {"id": "switchWidget", "checked": true}},
+    {"wait": {"id": "switchWidget", "checked": false}, "max_s": 5}
+  ]
+}

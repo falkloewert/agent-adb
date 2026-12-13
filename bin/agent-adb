@@ -6,6 +6,8 @@
                                   to unlock, "Agent is working", 5 s countdown. If the user taps the bubble the
                                   command does not run (exit 4/3, still locked 5)
   agent-adb adb <adb args>        adb through the wrapper: heartbeat to the app, checks pause, cancel and touches
+  agent-adb ui <tree|tap|long|drag|wait|gesture|on|off|status> …  screen elements by id or text, fast with the app's
+                                  optional accessibility service, else uiautomator; through the wrapper like `adb`
   agent-adb ask "Please do X"     (after start) question at the bubble with buttons, waits up to 8.5 min for the user's answer (typed
                                   text on stderr as "Instruction from the user: …"). Exit: done 0, cancelled 3, no
                                   answer 1, 4: the user took the phone ("Need device", continue with `wait`) or another
@@ -16,11 +18,14 @@
   agent-adb end ["result"]        restores the screen timeout, notification "Agent done, device free" (after the user
                                   cancelled: "Agent cancelled", without green). The optional sentence (what was done
                                   or changed, no secrets) shows in the app's history
+  agent-adb flow <name> [p=v …]   run a saved flow (JSON in ~/.config/agent-adb/flows or the plugin): each step goes
+                                  through the wrapper; a failing step stops the flow with its number and exit code
+  agent-adb flow list             flows for this device (manufacturer and app match), one line each
   agent-adb who                   who holds the phone, who waits
   agent-adb log [s]               the app's log of the last s seconds (default 300): taps, states, timings. After
                                   `ask` slow reactions appear on stderr ("app slow: …")
 Internal, called by the wrapper: uebernehme (take over), weiter (after idle), lebt (heartbeat), liest (back to reading).
-Device: AGENT_ADB_DEVICE=<serial or ip:port> (environment), else DEVICE in config.env, else ANDROID_SERIAL, else the only
+Device: AGENT_ADB_DEVICE=<serial or ip:port> (environment), else ANDROID_SERIAL, else DEVICE in config.env, else the only
 connected device. `start` exits 7 if that device is not reachable (after a phone restart wireless adb is off again).
 Config: ~/.config/agent-adb/config.env (mode 600, optional, KEY=value lines): DEVICE; LANGUAGE (de or en, default en:
 language on the phone); PIPER (else piper on PATH); VOICE (Piper voice model, in the language of LANGUAGE; without it
@@ -41,11 +46,13 @@ ponytail: Stürzt der Agent vor `ende` ab, bleibt der Timeout bei 30 min, bis da
 ponytail: Wartende haben keine feste Reihenfolge (wer nach der Freigabe zuerst nachsieht), nachbessern, wenn einer
 leer ausgeht. Ohne Thread-Kennung (T3CODE_THREAD_ID, CLAUDE_CODE_SESSION_ID) beachtet nur `start` die Sperre: rohe adb-Befehle
 aus einem Terminal gehen trotzdem dazwischen."""
-import fcntl, hashlib, json, math, os, random, re, shlex, shutil, sqlite3, subprocess, sys, time, urllib.parse, urllib.request
+import os, sys
+if sys.argv[1:2] in (["adb"], ["ui"]):  # Hülle bzw. agent-adb-ui ersetzt diesen Prozess, bevor AGENT_ADB_INTERN gesetzt ist;
+    # vor den übrigen Imports, spart ~45 ms je Aufruf
+    ziel = os.path.join(os.path.dirname(os.path.realpath(__file__)), "agent-adb-wrapper" if sys.argv[1] == "adb" else "agent-adb-ui")
+    os.execv(ziel, [ziel, *sys.argv[2:]])
+import fcntl, hashlib, json, math, random, re, shlex, shutil, sqlite3, subprocess, time, urllib.parse, urllib.request
 from pathlib import Path
-if sys.argv[1:2] == ["adb"]:  # die Hülle ersetzt diesen Prozess, bevor AGENT_ADB_INTERN gesetzt ist
-    huelle = str(Path(__file__).resolve().with_name("agent-adb-wrapper"))
-    os.execv(huelle, [huelle, *sys.argv[2:]])
 T0 = time.time()
 os.umask(0o077)  # Log, Verlauf und Zustand nur für diesen Nutzer: Zweck und Ergebnis-Satz sind Texte des Agenten
 os.environ["AGENT_ADB_INTERN"] = "1"  # eigene adb-Aufrufe zählen nicht als Agenten-Tätigkeit (Hülle)
@@ -75,7 +82,7 @@ def einziges():  # Seriennummer des einzigen verbundenen Geräts, sonst ""
     return z[0] if len(z) == 1 else ""
 
 
-D = os.environ.get("AGENT_ADB_DEVICE") or C.get("DEVICE") or os.environ.get("ANDROID_SERIAL") or einziges()
+D = os.environ.get("AGENT_ADB_DEVICE") or os.environ.get("ANDROID_SERIAL") or C.get("DEVICE") or einziges()
 if not D:
     sys.exit("agent-adb: no device. Connect exactly one device or set DEVICE=<serial or ip:port> in ~/.config/agent-adb/config.env")
 STAND = Path.home() / ".cache" / f"agent-adb-{D.split(':')[0]}"
@@ -599,7 +606,7 @@ def weiter(nur_lebt=False, warte=False, ansage=None, frist=None):
                 anweisung()
                 return 3
             if r != "weiter":
-                print("agent-adb: the user has the phone (button \"I need the phone\"). Call `agent-adb wait` "
+                print("agent-adb: the phone is paused (button \"I need the phone\", a call, or the screen went off). Call `agent-adb wait` "
                       "(Bash timeout 600000 ms), do not interfere with adb.", file=sys.stderr)
                 return 4
             START.write_text(json.dumps({"fid": fid, "seit": s["seit"], "was": s.get("was", ""), **({"liest": True} if s.get("liest") else {})}))
@@ -607,7 +614,7 @@ def weiter(nur_lebt=False, warte=False, ansage=None, frist=None):
                 ereignis("weiter")
             if s.get("liest"):
                 rand("liest")
-                meldung(3, T("👁 Agent liest mit", "👁 Agent is reading"), seit()[1] + T(" Danke.", " Thanks."), pausenknopf(), seit()[0])
+                meldung(3, T("👁 Agent im Hintergrund", "👁 Agent in the background"), seit()[1] + T(" Danke.", " Thanks."), pausenknopf(), seit()[0])
                 anweisung()
                 return 0
             meldung(3, T("🤖 Arbeitet weiter", "🤖 Working again"), seit()[1] + T(" Danke.", " Thanks."), pausenknopf(), seit()[0])
@@ -622,8 +629,134 @@ def weiter(nur_lebt=False, warte=False, ansage=None, frist=None):
             return 0
 
 
+ABLAEUFE = [Path.home() / ".config/agent-adb/flows",  # eigene, vom Agenten gespeichert
+            Path(__file__).resolve().parent.parent / "skills/control-phone/flows",  # im Plugin: allgemeine
+            Path(__file__).resolve().parent.parent / "skills/control-phone/devices"]  # und gerätespezifische (neben <gerät>.md)
+SCHRITTE = {"start", "wait", "tap", "long", "drag", "text", "key"}
+NAME = re.compile(r"[A-Za-z0-9._$/]+")  # $ für innere Klassen; Werte gehen trotzdem nur gequotet in die Shell
+
+
+def ablaeufe():  # {Name: (Datei, JSON)}, eigene vor denen aus dem Plugin
+    alle = {}
+    for ordner in ABLAEUFE:
+        for f in sorted(ordner.glob("*.json")) if ordner.is_dir() else ():
+            try:
+                j = json.loads(f.read_text())
+                if isinstance(j, dict):
+                    alle.setdefault(f.stem, (f, j))
+            except (OSError, ValueError) as e:
+                print(f"agent-adb flow: {f} unreadable: {e}", file=sys.stderr)
+    return alle
+
+
+def selektor(s):  # {"id", "text": [..], "desc": [..], "checked"} zu „id=…&checked=true;text=a|b&checked=true“ für agent-adb ui
+    if not isinstance(s, dict) or not {"id", "text", "desc"} & set(s) or set(s) - {"id", "text", "desc", "checked"}:
+        raise ValueError(f"selector needs id, text or desc (plus checked): {s!r}")
+    if "checked" in s and not isinstance(s["checked"], bool):
+        raise ValueError(f"checked must be true or false, got {s['checked']!r}")
+    extra = "" if "checked" not in s else "&checked=" + ("true" if s["checked"] else "false")
+    teile = []
+    for k in ("id", "text", "desc"):  # id zuerst: bleibt in jeder Sprache gleich
+        if k in s:
+            w = [s[k]] if isinstance(s[k], str) else s[k]
+            if not w or not all(isinstance(x, str) and x and not re.search(r"[;&|]", x) for x in w):
+                raise ValueError(f"{k} must be a non-empty string or list of strings without ; & |")
+            teile.append(f"{k}={'|'.join(w)}{extra}")
+    return ";".join(teile)
+
+
+def schritt_befehl(st, werte):
+    """Ein Schritt als Aufruf (Programm, Argumente). Keine Shell aus der Datei: nur geprüfte Namen und Selektoren."""
+    art = [k for k in st if k in SCHRITTE]
+    if len(art) != 1 or set(st) - SCHRITTE - {"max_s", "ms", "to", "edge", "hold_ms"}:
+        raise ValueError(f"step needs exactly one of {', '.join(sorted(SCHRITTE))}, unknown keys abort: {st!r}")
+    art = art[0]
+    v = st[art]
+    for k in ("max_s", "ms", "hold_ms"):  # Zahlen gleich hier prüfen, nicht erst mitten im Ablauf
+        if k in st and not (isinstance(st[k], (int, float)) and not isinstance(st[k], bool) and 0 < st[k] <= (120 if k == "max_s" else 30_000)):
+            raise ValueError(f"{k} must be a positive number, got {st[k]!r}")
+    ui = str(Path(__file__).resolve().with_name("agent-adb-ui"))
+    adb_ = str(Path(__file__).resolve().with_name("agent-adb-wrapper"))
+    if art == "start":
+        if not isinstance(v, dict) or len(v) != 1 or not isinstance(w := next(iter(v.values())), str) or not NAME.fullmatch(w):
+            raise ValueError(f"start wants one of action, package, component: {v!r}")
+        k, w = next(iter(v.keys())), shlex.quote(w)
+        # NEW_TASK|CLEAR_TASK: frisch öffnen, nicht auf der Seite, auf der die App zuletzt stand
+        befehl = {"action": f"am start -f 0x10008000 -a {w}", "component": f"am start -f 0x10008000 -n {w}",
+                  "package": f"monkey -p {w} -c android.intent.category.LAUNCHER 1"}.get(k)
+        if not befehl:
+            raise ValueError(f"start wants action, package or component, got {k}")
+        return [adb_, "shell", befehl]
+    if art == "key":
+        if not isinstance(v, str) or not re.fullmatch(r"[A-Z0-9_]+", v):
+            raise ValueError(f"key wants a key name like BACK or HOME: {v!r}")
+        return [adb_, "shell", f"input keyevent KEYCODE_{v.removeprefix('KEYCODE_')}"]
+    if art == "text":
+        if not isinstance(v, str) or v not in werte:
+            raise ValueError(f"text step needs the parameter {v}=… on the command line (texts never live in the file)")
+        return [adb_, "shell", "input text " + shlex.quote(werte[v].replace(" ", "%s"))]
+    if art == "wait":
+        return [ui, "wait", selektor(v), str(st.get("max_s", 10))]
+    # tap, long, drag warten bis max_s (Standard 5 s) auf ihr Ziel (AGENT_ADB_FRIST), die Seite lädt oft noch
+    if art == "tap":
+        return [ui, "tap", selektor(v)]
+    if art == "long":
+        return [ui, "long", selektor(v), str(int(st.get("ms", 800)))]
+    if "edge" in st and st["edge"] not in ("left", "right", "top", "bottom"):
+        raise ValueError(f"edge must be left, right, top or bottom, got {st['edge']!r}")
+    ziel = f"edge={st['edge']}" if "edge" in st else selektor(st.get("to"))
+    return [ui, "drag", selektor(v), ziel, f"hold={int(st.get('hold_ms', 300))}"]
+
+
+def ablauf(a):
+    """agent-adb flow <name> [param=value …] | flow list. Jeder Schritt ist ein eigener Aufruf durch die Hülle (Einstufung, Pause,
+    Finger, Sperre greifen wie bei Hand); Exit ≠ 0 bricht ab und nennt die Schrittnummer, der Agent übernimmt."""
+    alle = ablaeufe()
+    if a[:1] in (["list"], ["liste"]):
+        aus = adb("getprop ro.product.manufacturer; pm list packages").splitlines()
+        hersteller, pakete = (aus[0].strip().casefold() if aus else ""), {x.strip().removeprefix("package:") for x in aus[1:]}
+        for n, (f, j) in alle.items():
+            h = [x.casefold() for x in j.get("manufacturer", [])]
+            if (not h or hersteller in h) and (not j.get("package") or j["package"] in pakete):
+                print(f"{n}: {j.get('description', '')}" + (f" (params: {', '.join(j['params'])})" if j.get("params") else ""))
+        return 0
+    if not a or a[0] not in alle:
+        print(f"agent-adb flow: unknown flow {a[0] if a else ''!r}. `agent-adb flow list` shows the ones for this device; "
+              f"own flows live in {ABLAEUFE[0]}/<name>.json", file=sys.stderr)
+        return 2
+    f, j = alle[a[0]]
+    werte = dict(x.split("=", 1) for x in a[1:] if "=" in x)
+    if not START.exists():  # ohne Sitzung kein Rand und keine Fingerprüfung: ein Ablauf soll den Nutzer nicht überfahren
+        print("agent-adb flow: call `agent-adb start` first.", file=sys.stderr)
+        return 2
+    try:  # erst alles prüfen: ein Fehler in Schritt 5 soll nicht nach Schritt 4 auffallen
+        if set(j) - {"description", "manufacturer", "package", "params", "steps"} or not isinstance(j["steps"], list):
+            raise ValueError(f"top-level keys are description, manufacturer, package, params, steps, got {sorted(j)}")
+        befehle = [schritt_befehl(st, werte) for st in j["steps"]]
+    except (ValueError, KeyError, TypeError, AttributeError) as e:
+        print(f"agent-adb flow: {f} invalid, nothing run: {e}", file=sys.stderr)
+        return 2
+    env = {k: v for k, v in os.environ.items() if k != "AGENT_ADB_INTERN"}
+    env["AGENT_ADB_DEVICE"] = D
+    env["AGENT_ADB_EXAKT"] = "1"  # Selektoren nur exakt: „enthält“ träfe in Abläufen leicht das Falsche
+    t0 = time.time()
+    for n, (st, b) in enumerate(zip(j["steps"], befehle), 1):
+        art = next(k for k in st if k in SCHRITTE)
+        t = time.time()
+        r = subprocess.run(b, env={**env, "AGENT_ADB_FRIST": str(float(st.get("max_s", 5)))}, stdout=subprocess.DEVNULL).returncode
+        if r:
+            print(f"agent-adb flow: {a[0]} stopped at step {n}/{len(befehle)} ({art}), exit {r}. Check the screen and take over "
+                  "from there.", file=sys.stderr)
+            return r
+        print(f"step {n}/{len(befehle)} {art} ok ({time.time() - t:.1f} s)", file=sys.stderr)
+    print(f"agent-adb flow: {a[0]} done in {time.time() - t0:.1f} s")
+    return 0
+
+
 def main(a):
-    a = [{"end": "ende", "ask": "frage", "say": "sag", "wait": "warte", "who": "wer", "log": "protokoll"}.get(a[0], a[0]), *a[1:]] if a else a
+    a = [{"end": "ende", "ask": "frage", "say": "sag", "wait": "warte", "who": "wer", "log": "protokoll", "flow": "ablauf"}.get(a[0], a[0]), *a[1:]] if a else a
+    if a[:1] == ["ablauf"]:  # ohne connect/get-state vorab: jeder Schritt geht ohnehin durch die Hülle
+        return ablauf(a[1:])
     try:
         subprocess.run(["adb", "connect", D], capture_output=True, timeout=15)
         da = subprocess.run(["adb", "-s", D, "get-state"], capture_output=True, text=True, timeout=10).stdout.strip() == "device"
@@ -656,8 +789,8 @@ def main(a):
         ereignis("start", seit=lauf, zweck=a[1] if len(a) > 1 else "", name=programm(), wartete=int(WARTETE))
         rand("liest")
         t, seit_text = seit()
-        meldung(3, T("👁 Agent liest mit", "👁 Agent is reading"), seit_text + T(" Du kannst das Gerät weiter benutzen. Bevor er tippt, zählt die Blase 5 s herunter.",
-                                                                                   " You can keep using the device. Before it taps, the bubble counts down 5 s."),
+        meldung(3, T("👁 Agent im Hintergrund", "👁 Agent in the background"), seit_text + T(" Du kannst das Gerät weiter benutzen. Bevor er auf den Bildschirm geht, zählt die Blase 5 s herunter.",
+                                                                                   " You can keep using the device. Before it uses the screen, the bubble counts down 5 s."),
                 [knopf(T("Ich brauch das Gerät", "I need the device"), fid + ":pause")], t)
         verlauf_schicken()
         return 0
@@ -691,7 +824,7 @@ def main(a):
             START.write_text(json.dumps({**s, "liest": True}))
             timeout_zurueck()
             rand("liest")
-            meldung(3, T("👁 Agent liest mit", "👁 Agent is reading"), seit()[1] + T(" Du kannst das Gerät wieder benutzen.", " You can use the device again."), pausenknopf(), seit()[0])
+            meldung(3, T("👁 Agent im Hintergrund", "👁 Agent in the background"), seit()[1] + T(" Du kannst das Gerät wieder benutzen.", " You can use the device again."), pausenknopf(), seit()[0])
         return 0
     if a[:1] in (["weiter"], ["lebt"], ["warte"]):
         b = fremd(sperre())

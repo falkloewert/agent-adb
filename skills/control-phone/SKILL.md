@@ -17,8 +17,8 @@ Phone makers change Android in ways that matter for adb. Once per device: `adb s
 ## Show the user that you are on the phone
 
 1. Before the first action: `agent-adb start "<what you are doing>"`. It is quiet: a grey bubble with an eye, no edge, notification "Agent is reading". The user may keep using the phone.
-2. Read-only adb commands (`dumpsys`, `screencap`, `uiautomator dump`, `pull`, `pm list`, `getprop`, …) run straight away.
-3. The first command that changes something (`input`, `am start`, `install`, anything unknown) takes over the phone: screen stays on for 30 min, the user is asked to unlock, a blue edge appears, 5 s countdown, then your command runs. After 18 s without any adb command, the next reading command switches the phone back to the eye.
+2. Background commands (`dumpsys`, `pull`, `push`, `install`, `pm list`, `getprop`, `logcat`, …) run straight away and keep the grey eye.
+3. The first command that needs the screen (`screencap`, `uiautomator`, `agent-adb ui`, `input`, `am start`, `am broadcast`, `cmd activity start-activity`, `settings put`, …) takes over the phone: screen stays on for 30 min, the user is asked to unlock, a blue edge appears, 5 s countdown, then your command runs. After 18 s without any adb command, the next reading command switches the phone back to the eye.
 4. At the end, always (also on errors or abort): `agent-adb end "<one sentence: what you did or changed>"` (sentence optional, no secrets or typed input). The phone shows "Agent done, phone free" and restores the screen timeout. The app's history lists the last 20 runs (purpose, start to end, done or cancelled, your sentence, command names with counts, never arguments).
 
 Set a Bash timeout of at least 300000 ms on adb commands that change something (a takeover can wait for the user to unlock), and 600000 ms on `agent-adb start`, `wait` and `ask`.
@@ -32,7 +32,8 @@ Set a Bash timeout of at least 300000 ms on adb commands that change something (
 | 4 from `start`, or with stderr "phone held by" | Another agent session holds the phone (stderr names it) | Do not interfere with raw adb, ask the user |
 | 5 | Phone stays locked | `agent-adb end`, ask in chat |
 | 7 from `start` | Phone not reachable (wireless adb is off after a phone restart, or the address changed) | Tell the user; reconnect as in skill setup-phone, step 6 |
-| 6 | User touched the screen (not the bubble); the wrapper waited until 5 s after the last touch, command did not run | Check the screen (`uiautomator dump` or screenshot) before repeating, never blindly |
+| 6 | User touched the screen (not the bubble); the wrapper waited until 5 s after their finger left the screen (also during long swipes), command did not run | Check the screen (`agent-adb ui tree` or screenshot) before repeating, never blindly |
+| 8 | Same touch, but the command was a check (`screencap`, `uiautomator`, `agent-adb ui tree`/`wait`): it ran anyway (`ui tap`/`long`/`drag`/`gesture` exit 6 instead and do nothing) | Look at what you got, then go on |
 
 ### Ask the user on the phone
 
@@ -40,7 +41,7 @@ Set a Bash timeout of at least 300000 ms on adb commands that change something (
 
 ### Bubble and edge
 
-- The bubble floats on the right side. Your own `input tap` on it is ignored: if your target lies underneath, check with `uiautomator dump` first.
+- The bubble floats on the right side. Your own `input tap` or `ui tap` on it is ignored: if your target lies underneath, check with `agent-adb ui tree` first (the tree never contains the bubble).
 - Edge colours: none + grey eye reading, blue working, blue blinking about to start, white idle (20 s without adb, the user may briefly use the phone), purple the user has the phone, red stuck (5 min without adb), orange question, green done. Purple and orange blink three times, then only the bubble shows the state (some apps, e.g. password managers, reject taps while any overlay is visible).
 - Android hides third-party overlays inside the system Settings app: there the wrapper cannot see the user's touches, questions arrive as a loud notification.
 - If a foreign app suddenly is in front or a tap misses its target, the user may have used the phone: ask with `agent-adb ask "Did you use the phone?"` instead of tapping on.
@@ -62,12 +63,23 @@ In `~/.config/agent-adb/config.env` (mode 600, `KEY=value` lines):
 
 ## Seeing the screen
 
-- Elements: `adb shell uiautomator dump /sdcard/ui.xml` and `adb pull /sdcard/ui.xml`, for text, coordinates and states. Cheaper than an image.
+- Elements: `agent-adb ui tree` lists what is on screen, one line each (bounds, text, desc, id, states). Cheaper than an image.
+- Tap by element instead of coordinates: `agent-adb ui tap "text=Wi-Fi|WLAN"` (also `id=…`, `desc=…`; exact match first, then contains; alternatives with `|` cover languages), `ui long <sel> [ms]`, `ui drag <sel|x,y> <sel|x,y|edge=right> [hold=ms]` (press, move, hold at the target, release: moving icons between home screen pages), `ui wait <sel> [s]`, `ui gesture "x,y,ms;x,y,ms"` for raw waypoints. `agent-adb ui` without arguments shows the details.
+- Fast only with the app's optional accessibility service: `agent-adb ui on` adds it to the enabled services (others stay), `ui off` removes it, `ui status` says "active" or "not active". Measured on a Pixel over Tailscale: tree 0.5–0.7 s, tap by text 0.7–0.8 s; without the service the same commands fall back to uiautomator and `input` (tap about 4 s, `drag` without the hold, no `gesture`). Ask the user before `ui on`: it is a system permission and they will see it under Settings, Accessibility.
+- No useful tree in games, canvas apps, camera previews; WebViews fill in late. Then screenshot and coordinates.
 - Screenshot: `adb exec-out screencap -p > shot.png`, then read the image.
 - Video (animations, short-lived messages): `adb shell screenrecord --time-limit 15 /sdcard/v.mp4` (max 180 s, no audio), `adb pull`, view as contact sheet `ffmpeg -i v.mp4 -vf fps=4,scale=270:-1,tile=6x4 -frames:v 1 sheet.png`. Then `adb shell rm /sdcard/v.mp4`.
 
+## Saved flows
+
+A flow replays a known path through the UI in one call, without a model round per tap.
+- `agent-adb flow list`: flows for this device (manufacturer and app match), one line each. `agent-adb flow <name> [param=value …]` runs one. Every step goes through the wrapper, so pause, touches and the lock work as usual. A failing step stops the flow: stderr names the step number, the exit code is that step's (1 element not found, 6/8 the user touched the screen, 3/4/5 as above). Then check the screen and continue by hand.
+- Save your own after you found a reliable path: `~/.config/agent-adb/flows/<name>.json`. Never add flows to the plugin yourself, that is a reviewed manual step.
+- Format: `{"description": "…", "manufacturer": ["Google"], "package": "com.android.settings", "params": ["msg"], "steps": [...]}` (only `steps` is required). Steps, one key each: `{"start": {"action": "android.settings.WIFI_SETTINGS"}}` (or `package`, `component`; opens fresh), `{"wait": <sel>, "max_s": 5}`, `{"tap": <sel>}`, `{"long": <sel>, "ms": 800}`, `{"drag": <sel>, "to": <sel>}` or `"edge": "right"` with `"hold_ms": 1000`, `{"text": "msg"}` (types the call's `msg=…`; texts never go into the file), `{"key": "BACK"}`. `tap`, `long` and `drag` wait up to `max_s` (default 5) for their target. Selector: `{"id": "switchWidget", "text": ["WLAN", "Wi-Fi"], "desc": […], "checked": true}`, id is tried first, then text, then desc, all exact. No coordinates, no shell: an unknown key rejects the whole file before anything runs.
+- Example: [flows/wifi-off.json](flows/wifi-off.json).
+
 ## Pitfalls
 
-- `adb shell input text` with Gboard adds a space after every period. Check the field afterwards with `uiautomator dump`.
+- `adb shell input text` with Gboard adds a space after every period. Check the field afterwards with `agent-adb ui tree`.
 - Never re-pair a device that only lost its connection: pairing survives. Re-pair only on `failed to authenticate`.
 - `cmd notification post` is no substitute for the app's notifications: Android blocks heads-up pop-ups for the Shell app.

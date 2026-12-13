@@ -6,7 +6,7 @@
     <string name="status_question">An agent is waiting for you</string>
     <string name="status_pause">You have the device, the agent is waiting</string>
     <string name="status_idle">The agent is idle right now</string>
-    <string name="status_reading">An agent is reading, you can use the device</string>
+    <string name="status_reading">An agent works in the background, you can use the device</string>
     <string name="status_stuck">The agent stopped responding</string>
     <string name="status_done">The agent is done</string>
     <string name="status_working">An agent is working</string>
@@ -19,6 +19,8 @@
     <string name="announcements">Announcements</string>
     <string name="voice">Voice</string>
     <string name="voice_summary">Announce start, questions and end</string>
+    <string name="volume_phone">Same as phone</string>
+    <string name="volume_phone_summary">Uses the phone\'s media volume, off: own volume below</string>
     <string name="volume">Volume: %1$d %%</string>
     <string name="volume_summary">As media sound, gets through Do Not Disturb</string>
     <string name="quieter">Quieter</string>
@@ -33,14 +35,20 @@
     <string name="design">Design</string>
     <string name="design_cookie">Cookie</string>
     <string name="design_circle">Circle</string>
+    <string name="design_glass">Glass</string>
+    <string name="glass_mode">Glass</string>
+    <string name="glass_mode_summary">Frosted reads better, clear shows more of the background. The blur only shows on the bubble over other apps</string>
+    <string name="glass_frosted">Frosted</string>
+    <string name="glass_clear">Clear</string>
     <string name="teeth">Scallops: %1$d</string>
     <string name="fewer">Fewer</string>
     <string name="more">More</string>
     <string name="color_scheme">Color scheme</string>
-    <string name="color_scheme_summary">Also colors the edge. The meaning stays: blue works, orange asks, purple paused, red stuck, green done</string>
+    <string name="color_scheme_summary">The meaning stays: blue works, orange asks, purple paused, red stuck, green done</string>
     <string name="scheme_classic">Classic</string>
     <string name="scheme_pastel">Pastel</string>
     <string name="scheme_bold">Bold</string>
+    <string name="scheme_like_bubble">Like bubble</string>
     <string name="appearance">Appearance</string>
     <string name="appearance_system">System</string>
     <string name="appearance_light">Light</string>
@@ -50,7 +58,7 @@
     <string name="size_medium">Medium</string>
     <string name="size_large">Large</string>
     <string name="state_countdown">Countdown</string>
-    <string name="state_reading">Reading</string>
+    <string name="state_reading">Background</string>
     <string name="state_pause">Paused</string>
     <string name="state_stuck">Stuck</string>
     <string name="state_touched">Touched</string>
@@ -128,7 +136,7 @@
     <string name="halts_value">%1$d×, %2$s in total</string>
     <string name="questions">Questions to you</string>
     <string name="commands">Commands</string>
-    <string name="commands_reading">Reading (screenshots, queries)</string>
+    <string name="commands_reading">Background (install, files, logs)</string>
     <string name="commands_none">No commands</string>
     <string name="commands_note">Command names only, never what was typed.</string>
     <string name="open_chat">Open chat</string>
@@ -136,4 +144,6 @@
     <string name="dur_min">%1$d min</string>
     <string name="dur_h_only">%1$d h</string>
     <string name="dur_h">%1$d h %2$d min</string>
+    <string name="bedienhilfe_name">Agent ADB: faster control</string>
+    <string name="bedienhilfe_text">Optional. Lets an agent you started with agent-adb read the screen\'s elements and tap or swipe them directly, much faster than screenshots. It only acts on the agent\'s request over adb, the edge and bubble work as before. Turn it off here any time.</string>
 </resources>

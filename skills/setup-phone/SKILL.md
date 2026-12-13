@@ -48,6 +48,8 @@ adb shell pm grant io.github.falkloewert.agentadb android.permission.POST_NOTIFI
 
 Both lines only allow what the app needs: drawing over other apps (edge and bubble) and notifications (questions, "done"). The second line is for Android 13 and newer; on Android 11 and 12 notifications are allowed by default and `pm grant` fails, skip it there (`adb shell getprop ro.build.version.sdk` below 33). Without notifications only the notification is missing, the bubble still works.
 
+Optional, ask the user first: `agent-adb ui on` turns on the app's accessibility service, which makes reading and tapping screen elements (`agent-adb ui`) several times faster than uiautomator. It is added to the list of enabled accessibility services (others stay on) and shows up under Settings, Accessibility, where the user can turn it off; `agent-adb ui off` does the same.
+
 ## 4. Test the edge
 
 The user unlocks the phone first: overlays are invisible on the lock screen.

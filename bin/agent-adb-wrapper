@@ -8,10 +8,14 @@ Vor jedem Befehl liest sie files/antwort der App (ein adb-Weg, gemessen 50–90 
 Meldung „Ich brauch das Gerät“ oder „Abbrechen“ getippt, läuft `agent-adb weiter` und der Befehl nicht (Exit 4/3).
 Im selben Weg liest sie files/finger (letzte Berührung des Nutzers, schreibt die Blase): Neue Berührung seit dem letzten
 Befehl, dann wartet sie bis 5 s danach und der Befehl läuft nicht (Exit 6), der Agent prüft erst den Bildschirm.
+Prüfbefehle (PRUEF: Screenshot, uiautomator, Baum der Bedienungshilfe) laufen trotzdem und enden dann mit Exit 8 statt 0.
+Die Blase sieht nur den Anfang einer Geste: Liegt der Finger noch (Wischen, dumpsys input), wartet sie weiter und lässt die
+Blase das Tipp-Zeichen zeigen (--ez finger true), bis 5 s nach dem Loslassen.
 Das Lebenszeichen geht über `agent-adb lebt`. Nach einem Screenshot blitzt der Bildschirm. Scheitert ein Befehl,
 nennt sie die App im Vordergrund (vielleicht bedient der Nutzer das Handy).
-Nach `agent-adb start` liest der Agent nur (graue Blase mit Auge, der Nutzer darf das Handy benutzen): lesende Befehle
-(nur_lesen) laufen ohne Countdown, Lebenszeichen und Fingerprüfung. Der erste andere Befehl ruft `agent-adb uebernehme`
+Nach `agent-adb start` liest der Agent nur (graue Blase mit Auge, der Nutzer darf das Handy benutzen): Befehle ohne
+Bildschirm (nur_lesen: alles außer BEDIENT, also Screenshot, tippen, App öffnen/schließen, Anzeige umstellen, interaktive Shell) laufen ohne Countdown,
+Lebenszeichen und Fingerprüfung. Der erste andere Befehl ruft `agent-adb uebernehme`
 (Countdown, dann wie oben). Nach Leerlauf (18 s) schaltet ein lesender Befehl per `agent-adb liest` zurück aufs Auge.
 Hat ein anderer Thread das Handy, endet der adb-Befehl eines Agenten ohne eigene Sperre mit Exit 4, ohne zu laufen.
 Sonst, ohne Thread-Kennung (eigenes Terminal) und für agent-adb selbst (AGENT_ADB_INTERN) reicht sie nur durch.
@@ -20,8 +24,8 @@ Jeder Befehl landet ohne Argumente in ~/.local/state/agent-adb/befehle-<JJJJ-MM>
 schreibt dazu Lauf-Zeilen mit Art „lauf“); `agent-adb end` löscht Monate über 3.
 ponytail: das Log nennt unbekannte Befehle nur „?“ (Datenschutz geht vor), für die Auswertung der nur_lesen-Liste
 fehlen dadurch ihre Namen; BEKANNT erweitern, wenn „?“ oft vorkommt.
-ponytail: nur_lesen kennt nur eine feste Liste, Unbekanntes gilt als störend (ein Countdown zu viel); erweitern, wenn
-ein harmloser Befehl oft unnötig übernimmt."""
+ponytail: nur_lesen kennt nur die Wörter in BEDIENT, alles andere bleibt beim Auge (auch install -r einer offenen App);
+erweitern, wenn ein Befehl den Nutzer beim Bedienen stört, ohne dass blau war."""
 import fcntl, json, os, re, shlex, shutil, subprocess, sys, time
 from pathlib import Path
 os.umask(0o077)  # Sperre und Zustand nur für diesen Nutzer, wie in agent-adb
@@ -44,8 +48,9 @@ while i < len(a) and a[i].startswith("-"):
         s_opt = a[i + 1]
     i += 2 if a[i] in ("-s", "-t", "-H", "-P", "-L") else 1
 befehl = a[i] if i < len(a) else ""
-# Gerät wie in agent-adb: AGENT_ADB_DEVICE, DEVICE aus config.env, ANDROID_SERIAL, sonst das einzige verbundene
-geraet = s_opt or os.environ.get("AGENT_ADB_DEVICE") or C.get("DEVICE") or os.environ.get("ANDROID_SERIAL", "")
+# Gerät wie in agent-adb: AGENT_ADB_DEVICE, ANDROID_SERIAL, DEVICE aus config.env, sonst das einzige verbundene.
+# ANDROID_SERIAL vor DEVICE: wer den Emulator per ANDROID_SERIAL wählt, darf nie auf dem echten Handy landen (Vorfall).
+geraet = s_opt or os.environ.get("AGENT_ADB_DEVICE") or os.environ.get("ANDROID_SERIAL") or C.get("DEVICE", "")
 if not geraet and not os.environ.get("AGENT_ADB_INTERN") and befehl not in ("devices", "connect", "pair", "version", "start-server", "kill-server"):
     try:
         z = [x.split()[0] for x in subprocess.run([ADB, "devices"], capture_output=True, text=True, timeout=10).stdout.splitlines()[1:]
@@ -54,7 +59,7 @@ if not geraet and not os.environ.get("AGENT_ADB_INTERN") and befehl not in ("dev
     except subprocess.TimeoutExpired:
         pass
 if geraet:
-    os.environ["ANDROID_SERIAL"] = geraet  # ohne -s gilt DEVICE aus config.env, auch wenn mehrere Geräte verbunden sind
+    os.environ["ANDROID_SERIAL"] = geraet  # ohne -s und ANDROID_SERIAL gilt DEVICE aus config.env, auch wenn mehrere Geräte verbunden sind
 stand = Path.home() / ".cache" / f"agent-adb-{geraet.split(':')[0]}"
 puls = stand.with_name(stand.name + "-puls")
 gemeldet = stand.with_name(stand.name + "-finger")  # Berührung des Nutzers, die schon zu Exit 6 geführt hat (Zeit am Handy)
@@ -84,13 +89,23 @@ def finger(a):  # (letzte Berührung des Nutzers, jetzt), beides Uhr des Handys 
 
 
 FINGER = f"echo finger $(cat {D}/finger 2>/dev/null) jetzt $(date +%s)"
+# Liegt gerade ein echter Finger auf dem Bildschirm? Eingeschleuste Tipps haben DeviceId(-1)
+# ponytail: Format von dumpsys input aus Android 17 (Pixel), ältere Formate zählen nie als „liegt“ (dann wie vorher nur der Anfang)
+UNTEN = "; echo unten $(dumpsys input | sed -n '/TouchStatesByDisplay/,/CursorStatesByDisplay/p' | grep -c 'DeviceId([0-9]')"
 
 
 LESEN = {"dumpsys", "getprop", "cat", "ls", "grep", "head", "tail", "wc", "stat", "date", "echo", "printf", "test", "[", "ps",
          "top", "df", "du", "id", "whoami", "uptime", "pidof", "screencap", "logcat", "cd", "pwd", "md5sum", "sha1sum",
          "sha256sum", "tr", "cut", "sort", "uniq", "sleep", "true", "false", "file", "realpath", "readlink", "basename", "dirname"}
-LESEN2 = {("pm", "list"), ("pm", "path"), ("pm", "dump"), ("settings", "get"), ("settings", "list"), ("uiautomator", "dump"),
-          ("content", "query"), ("cmd", "package")}  # cmd package list …; install-Unterbefehle laufen über pm/adb install
+# Nur diese Befehle brauchen den Bildschirm (anschauen, tippen, App öffnen oder schließen, Anzeige umstellen): der Nutzer soll die
+# Finger weglassen. Grau heißt, der Agent arbeitet nur im Hintergrund. Wörter statt geteilter Befehle: auch in sh -c '…' oder run-as erkannt, ein Wort in getipptem Text oder
+# Dateinamen macht höchstens einmal zu oft blau
+# am broadcast: Systemoberfläche, Demo-Modus, die Bedienungshilfe (`agent-adb ui`); eigene Aufrufe der Hülle und von agent-adb gehen
+# am echten adb vorbei (app(), AGENT_ADB_INTERN) und machen nicht blau
+BEDIENT = re.compile(r"\b(screencap|screenrecord|uiautomator|input|monkey|instrument|reboot|am\s+(start|force-stop|kill|stack|task|broadcast)"
+                     r"|cmd\s+activity\s+(start|force-stop|kill|broadcast|stack|task)"
+                     r"|settings\s+(put|delete|reset)|wm\s+\w|cmd\s+(uimode|overlay|display|statusbar)|svc\s+power"
+                     r"|pm\s+(clear|disable|hide|suspend)|locksettings)")
 
 
 def stuecke(rest):
@@ -98,7 +113,7 @@ def stuecke(rest):
     oder mit \ davor bleibt ein Argument (getippter Text). None: Anführungszeichen offen, nicht sicher zu teilen."""
     try:
         lex = shlex.shlex(re.sub(r"[<>]&", ">_", re.sub(r"\\.", "_", rest, flags=re.S)), posix=False, punctuation_chars=";|&()`\n")
-        lex.whitespace, lex.whitespace_split = " \t\r", True
+        lex.whitespace, lex.whitespace_split, lex.commenters = " \t\r", True, ""  # # ist auf dem Gerät kein Kommentar mitten im Wort
         woerter = list(lex)
     except ValueError:
         return None
@@ -112,23 +127,11 @@ def stuecke(rest):
     return teile
 
 
-def nur_lesen():  # stört der Befehl den Nutzer nicht (kein Tippen, keine App nach vorn, keine Installation)?
-    if befehl in ("pull", "logcat", "get-state", "get-serialno", "bugreport"):
-        return True
+def nur_lesen():  # darf der Nutzer weiter bedienen (Agent braucht den Bildschirm nicht)? Installieren, Dateien, Logs, Rechte: ja
     if befehl not in ("shell", "exec-out"):
-        return False
-    rest = a[i + 1:]
-    if not rest:  # interaktive Shell
-        return False
-    if re.search(r"(?<![0-9&])>(?!&)", " ".join(rest).replace("2>/dev/null", "")):  # Umleitung schreibt eine Datei
-        return False
-    for w in stuecke(" ".join(rest)) or [["?"]]:
-        if w[0] in LESEN or tuple(w[:2]) in LESEN2 and not (w[:2] == ["cmd", "package"] and w[2:3] != ["list"]):
-            continue
-        if w[0] == "find" and not {"-delete", "-exec", "-execdir"} & set(w):
-            continue
-        return False
-    return True
+        return befehl not in ("reboot", "sideload")
+    rest = " ".join(a[i + 1:])
+    return bool(rest) and not BEDIENT.search(rest)  # ohne Befehl: interaktive Shell, alles möglich
 
 
 # Befehle mit Unterbefehl, der mitgeloggt wird: nur aus dieser Liste, sonst könnte ein Wort aus getipptem Text landen
@@ -170,7 +173,10 @@ def name(w):  # „input tap“, „screencap“; Unbekanntes als „?“, Unter
 def mitschreiben(art):  # nur Befehlsnamen: Argumente können getippten Text oder Passwörter enthalten
     teile = [befehl if befehl in ("install", "push", "pull", "logcat", "reboot", "uninstall", "install-multiple", "bugreport",
                                   "get-state", "get-serialno", "forward", "reverse", "root", "remount", "tcpip", "sideload") else "?"]
-    if befehl in ("shell", "exec-out"):
+    ui = os.environ.get("AGENT_ADB_UI", "")
+    if befehl in ("shell", "exec-out") and re.fullmatch(r"[a-z]+", ui):  # von agent-adb ui: dessen Unterbefehl statt der Shell-Zeile
+        teile = ["ui " + ui]
+    elif befehl in ("shell", "exec-out"):
         rest = " ".join(a[i + 1:])
         st = stuecke(rest)
         teile = ["?"] if st is None else [name(w) for w in st] or ["shell"]
@@ -274,6 +280,18 @@ def ha(was):  # agent-adb aufrufen, bei Halt, Abbruch oder Sperre mit dessen Exi
 
 
 lesend = nur_lesen()
+# Prüfbefehle laufen auch nach einer Berührung (der Agent soll ja nachsehen): Screenshot, uiautomator, Baum der Bedienungshilfe.
+# Nur, wenn kein anderer Teilbefehl den Bildschirm braucht: `screencap … && input tap …` läuft nach einer Berührung nicht
+PRUEF = re.compile(r"(\S*/)?(screencap|uiautomator\s+dump)(\s|$)|cmd\s+activity\s+broadcast\s+(-f\s+0x20\s+)?-n\s+\S+/\.Bedienung\s+--es\s+befehl\s+baum\s*$")
+
+
+def pruefbefehl():
+    st = stuecke(" ".join(a[i + 1:])) if befehl in ("shell", "exec-out") else None
+    teile = [" ".join(w) for w in st or []]
+    return any(PRUEF.match(t) for t in teile) and all(PRUEF.match(t) or not BEDIENT.search(t) for t in teile)
+
+
+beruehrt = False
 with open(puls.with_name(puls.name + ".lock"), "a") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)  # zwei Befehle gleichzeitig nach einer Pause: nur einer zählt herunter
     liest = was_liest = start().get("liest")
@@ -309,14 +327,20 @@ with open(puls.with_name(puls.name + ".lock"), "a") as lock:
     if not liest and f > max(alt, start().get("seit", 0)):
         print("agent-adb: the user touched the phone, waiting until 5 s after their last touch.", file=sys.stderr)
         bis = time.time() + 100
-        while jetzt - f < 5 and time.time() < bis:
-            time.sleep(min(5, 5 - (jetzt - f) + 0.2))
-            f2, jetzt = finger(lesen(FINGER))
-            f = max(f, f2) if jetzt else f
+        unten = True
+        while (jetzt - f < 5 or unten) and time.time() < bis:
+            time.sleep(1 if unten else min(5, 5 - (jetzt - f) + 0.2))
+            w = lesen(FINGER + UNTEN)
+            f2, jetzt = finger(w)
+            unten = bool(w and w[-2:-1] == ["unten"] and w[-1] != "0")
+            f = max(f, f2, jetzt if unten else 0) if jetzt else f
             jetzt = jetzt or f + 5  # Handy weg: nicht ewig warten
+            if unten:
+                app("--ez", "finger", "true")  # Blase: Tipp-Zeichen, solange der Finger liegt
         gemeldet.write_text(str(f))
-        if any(x in ("screencap", "uiautomator") for x in " ".join(a).split()):  # Prüfbefehl selbst: laufen lassen
-            print("agent-adb: the user touched the phone, check the screen.", file=sys.stderr)
+        if pruefbefehl():  # Prüfbefehl selbst: laufen lassen, Exit 8 statt 0 (ein Ablauf bricht dann ab)
+            print("agent-adb: the user touched the phone, check the screen. Command ran anyway (exit 8 if it succeeded).", file=sys.stderr)
+            beruehrt = True
         else:
             print("agent-adb: the user touched the phone. Command NOT run (exit 6). Check with a screenshot or uiautomator "
                   "dump that you are still where you expect, then go on." + (" They are still using it." if jetzt - f < 5 else ""),
@@ -345,4 +369,6 @@ if r and shell in (["input"], ["am"]):  # grep, test usw. enden auch im Normalfa
 if not liest and any("screencap" in x for x in a):  # Auge: Rand ist weg, kein Blitz über den Bildschirm des Nutzers
     app("--ez", "blitz", "true")
     time.sleep(0.4)  # Blitz soll nicht im nächsten Screenshot landen
+if beruehrt and r == 0:
+    sys.exit(8)
 sys.exit(r)

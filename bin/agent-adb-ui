@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""Elements on the screen, read and tapped through the app's optional accessibility service (fast) or uiautomator (slow).
+  agent-adb ui on | off | status         enable or disable the service (adds to or removes from the enabled list, other
+                                         services stay), status exits 0 active, 1 not active
+  agent-adb ui tree [--xml]              elements on screen, one line each: bounds, text, desc, id, states
+  agent-adb ui tap <sel>                 tap the first match
+  agent-adb ui long <sel> [ms]           long press (default 800 ms)
+  agent-adb ui drag <from> <to> [hold=ms]  press 600 ms, move, hold at the target (default 300 ms), release
+  agent-adb ui wait <sel> [s]            until the element is there (default 10 s), exit 1 if not
+  agent-adb ui gesture "x,y,ms;x,y,ms"   raw waypoints: down at the first point for ms, move to the next in ms, release
+<sel>: id=<resource-id>, text=<text> or desc=<content-desc>, alternatives with | (text=Wi-Fi|WLAN), extra conditions
+with & (id=switchWidget&checked=true), fallbacks with ; (id=wifi;text=Wi-Fi). Exact match (case-insensitive) first, else
+contains. <from>/<to> may also be x,y; <to> may be edge=left|right|top|bottom.
+Every call goes through the wrapper (blue edge, countdown, touch check) like `agent-adb adb shell input tap`. If the user
+touched the screen, tap/long/drag/gesture do nothing and exit 6; tree and wait still read the screen and exit 8.
+Without the service everything falls back to uiautomator and input (stderr says so); drag then ignores hold, gesture fails.
+Exit: 0 done, 1 not found or not active, 2 usage, 3/4/5/6/8 as for `agent-adb adb`.
+ponytail: der Baum kommt bei Spielen, Canvas und Kamera leer oder grob, dann Screenshot und Koordinaten."""
+import json, os, re, shlex, shutil, subprocess, sys, time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+PKG = "io.github.falkloewert.agentadb"
+DIENST = PKG + "/.Bedienhilfe"
+HUELLE = str(Path(__file__).resolve().with_name("agent-adb-wrapper"))
+os.environ.pop("AGENT_ADB_INTERN", None)  # Baum, Ein- und Ausschalten laufen wie jeder Bildschirm-Befehl durch die Hülle
+PFAD = os.pathsep.join(p for p in os.environ.get("PATH", "").split(os.pathsep)
+                       if p and os.path.basename(os.path.realpath(os.path.join(p, "adb"))) != "agent-adb-wrapper")
+ADB = shutil.which("adb", path=PFAD)
+W = ""  # Unterbefehl fürs Befehlslog der Hülle
+GESAGT = False  # Hinweis „uiautomator“ schon ausgegeben
+MARKE_JETZT = ""  # Prüfsumme von Finger und Antwort beim letzten Baum
+
+
+def geraet():  # wie in der Hülle: AGENT_ADB_DEVICE, ANDROID_SERIAL, DEVICE aus config.env, sonst das einzige verbundene
+    try:
+        c = dict(z.strip().split("=", 1) for z in (Path.home() / ".config/agent-adb/config.env").read_text().splitlines() if "=" in z)
+    except FileNotFoundError:
+        c = {}
+    g = os.environ.get("AGENT_ADB_DEVICE") or os.environ.get("ANDROID_SERIAL") or c.get("DEVICE", "")
+    if not g:
+        z = [x.split()[0] for x in subprocess.run([ADB, "devices"], capture_output=True, text=True, timeout=10).stdout.splitlines()[1:]
+             if x.endswith("\tdevice")]
+        g = z[0] if len(z) == 1 else ""
+    return g
+
+
+def huelle(cmd):  # (Exit, Ausgabe) eines Shell-Befehls durch die Hülle; ihre Hinweise gehen direkt auf stderr
+    r = subprocess.run([HUELLE, "shell", cmd], stdout=subprocess.PIPE, text=True, errors="replace", env={**os.environ, "AGENT_ADB_UI": W})
+    return r.returncode, r.stdout
+
+
+def direkt(cmd):  # (Exit, Ausgabe) am echten adb, ohne Hülle
+    r = subprocess.run([ADB, "-s", G, "shell", cmd], capture_output=True, text=True, errors="replace", timeout=60)
+    return r.returncode, r.stdout
+
+
+# Finger und Antwort der Blase (Berührung, „Ich brauch das Gerät“) als Prüfsumme: der Baum liest sie mit, die Geste danach läuft
+# direkt (spart einen Weg durch die Hülle, ~150 ms), aber nur, wenn sich seit dem Baum nichts geändert hat
+APP = f"/sdcard/Android/data/{PKG}/files"
+MARKE = f"$(cat {APP}/finger {APP}/antwort 2>/dev/null | md5sum | cut -c1-12)"
+
+
+def nach_marke(marke, cmd):  # (Exit, Ausgabe) von cmd, nur wenn der Nutzer seit dem Baum nichts angefasst hat, sonst Exit 6
+    if not re.fullmatch(r"[0-9a-f]{12}", marke):
+        sys.exit("agent-adb ui: no valid tree marker, read the tree again")
+    r, aus = direkt(f"if [ \"{MARKE}\" = {marke} ]; then {cmd}; else echo agent-adb-beruehrt; fi")
+    if "agent-adb-beruehrt" in aus:
+        print("agent-adb ui: the user touched the phone or the bubble after the tree was read. Nothing done (exit 6), "
+              "check the screen first.", file=sys.stderr)
+        sys.exit(6)
+    return r, aus
+
+
+def broadcast(befehl, *extra):
+    return f"cmd activity broadcast -f 0x20 -n {PKG}/.Bedienung --es befehl {befehl} " + " ".join(shlex.quote(x) for x in extra)
+
+
+# Der Dienst gibt den Baum als Ergebnistext zurück (Broadcast completed: result=1, data="<?xml …"), ohne ihn uiautomator
+BAUM = (f"echo {MARKE}; r=$({broadcast('baum')}); case \"${{r%%, data=*}}\" in *result=0*|*result=3*) echo \"ersatz ${{r##*result=}}\"; uiautomator dump /data/local/tmp/agent-adb-ui.xml "
+        ">/dev/null && cat /data/local/tmp/agent-adb-ui.xml; rm -f /data/local/tmp/agent-adb-ui.xml;; *) echo dienst; echo \"$r\";; esac")
+
+
+def baum():
+    """(Exit der Hülle, Knoten als Liste von dict in Dokumentreihenfolge, über Dienst?, XML) Eigene Fenster fehlen.
+    MARKE merkt sich den Stand von Finger und Antwort für die Geste danach."""
+    global GESAGT, MARKE_JETZT
+    r, aus = huelle(BAUM)
+    if r not in (0, 8):
+        sys.exit(r)
+    MARKE_JETZT, _, aus = aus.partition("\n")
+    quelle, _, xml = aus.partition("\n")
+    if quelle == "dienst" and "result=1" not in xml.split("data=", 1)[0] or "</hierarchy>" not in xml:
+        print("agent-adb ui: could not read the screen:", xml.strip()[:300] or quelle, file=sys.stderr)
+        sys.exit(1)
+    # bei `wait` nur einmal; „ersatz“ statt des Worts uiautomator, sonst hielte die Hülle das echo für einen Bildschirm-Befehl
+    if quelle.startswith("ersatz") and not GESAGT:
+        print("agent-adb ui: " + ("this screen hides its elements from the service (sensitive data)" if quelle.startswith("ersatz 3") else
+              "accessibility service not active (`agent-adb ui on`)") + ", used uiautomator (slower).", file=sys.stderr)
+        GESAGT = True
+    xml = xml[xml.index("<?xml") if "<?xml" in xml else xml.index("<hierarchy"):xml.rindex("</hierarchy>") + 12]
+    try:  # Zeichen, die XML nicht erlaubt (U+FFFE aus App-Texten)
+        knoten = [dict(k.attrib) for k in ET.fromstring(re.sub("[\ufffe\uffff]", "\ufffd", xml)).iter("node") if k.get("package") != PKG]
+    except ET.ParseError as e:
+        print("agent-adb ui: could not parse the screen:", e, file=sys.stderr)
+        sys.exit(1)
+    for k in knoten:
+        x1, y1, x2, y2 = map(int, re.findall(r"-?\d+", k.get("bounds", "[0,0][0,0]")))
+        k["_b"] = (x1, y1, x2, y2)
+    return r, knoten, quelle == "dienst", xml
+
+
+def finde(knoten, sel):
+    """Erster Knoten zu sel: Ausweich-Selektoren mit ; (der erste mit Treffer gilt, Abläufe: id, dann text/desc), Bedingungen
+    mit & (alle), Alternativen im Wert mit |. text/desc erst exakt, dann enthält; id exakt oder als Ende von „<paket>:id/…“."""
+    for teil in (x for x in sel.split(";") if x):
+        bed = []
+        for b in teil.split("&"):
+            art, _, wert = b.partition("=")
+            if art not in ("id", "text", "desc", "checked") or not wert:
+                print(f"agent-adb ui: selector terms are id=…, text=…, desc=…, checked=true|false, got {b!r}", file=sys.stderr)
+                sys.exit(2)
+            bed.append((art, [w.strip().casefold() for w in wert.split("|") if w.strip()]))
+        da = [k for k in knoten if k["_b"][2] > k["_b"][0] and k["_b"][3] > k["_b"][1]]  # sichtbar mit Fläche
+        for exakt in (True,) if os.environ.get("AGENT_ADB_EXAKT") else (True, False):  # Abläufe: nur exakt
+            treffer = [k for k in da if all(passt(k, art, werte, exakt) for art, werte in bed)]
+            if treffer:
+                if len(treffer) > 1:
+                    print(f"agent-adb ui: {len(treffer)} matches for {teil}, using the first ({zeile(treffer[0])})", file=sys.stderr)
+                return treffer[0]
+    return None
+
+
+def passt(k, art, werte, exakt):
+    if art == "checked":
+        return k.get("checked", "false") in werte
+    if art == "id":
+        v = k.get("resource-id", "").casefold()
+        return any(v == w or v.endswith(":id/" + w) for w in werte)
+    v = k.get("text" if art == "text" else "content-desc", "").strip().casefold()
+    return v in werte if exakt else any(w in v for w in werte)
+
+
+def mitte(k):
+    x1, y1, x2, y2 = k["_b"]
+    return (x1 + x2) // 2, (y1 + y2) // 2
+
+
+def zeile(k):
+    x1, y1, x2, y2 = k["_b"]
+    teile = [f"[{x1},{y1}][{x2},{y2}]"]
+    if k.get("text"):
+        teile.append(f"text={json.dumps(k['text'], ensure_ascii=False)}")
+    if k.get("content-desc"):
+        teile.append(f"desc={json.dumps(k['content-desc'], ensure_ascii=False)}")
+    if k.get("resource-id"):
+        teile.append("id=" + k["resource-id"].split(":id/")[-1])
+    teile += [s for s in ("clickable", "long-clickable", "scrollable", "checked", "selected", "focused", "password") if k.get(s) == "true"]
+    if k.get("enabled") == "false":
+        teile.append("disabled")
+    return " ".join(teile)
+
+
+def ziel(knoten, s):  # Selektor oder x,y zu Punkt; None: nicht gefunden
+    if re.fullmatch(r"\d+,\d+", s):
+        return tuple(map(int, s.split(",")))
+    k = finde(knoten, s)
+    return mitte(k) if k else None
+
+
+def geste(punkte, dienst, ersatz):
+    """Wegpunkte [(x, y, ms)] über den Dienst, sonst der Ersatzbefehl (input …). Gleich nach dem Baum, nur ohne neue Berührung."""
+    if dienst:
+        _, aus = nach_marke(MARKE_JETZT, broadcast("geste", "--es", "punkte", ";".join(f"{x},{y},{ms}" for x, y, ms in punkte)))
+        if "result=1" in aus:
+            return 0
+        if "abgebrochen" in aus:  # ein echter Finger hat die Geste unterbrochen
+            print("agent-adb ui: the user touched the screen during the gesture (exit 6), check the screen first.", file=sys.stderr)
+            return 6
+        print("agent-adb ui: gesture failed:", aus.strip()[-200:], file=sys.stderr)
+        return 1
+    if not ersatz:
+        print("agent-adb ui: raw gestures need the accessibility service (`agent-adb ui on`).", file=sys.stderr)
+        return 1
+    r, _ = nach_marke(MARKE_JETZT, ersatz)
+    return r
+
+
+def baum_bis(*sels):  # Baum, bis alle Ziele da sind oder AGENT_ADB_FRIST (s, Abläufe: Seite lädt noch) abgelaufen ist
+    bis = time.time() + float(os.environ.get("AGENT_ADB_FRIST", 0))
+    while True:
+        r, knoten, dienst, _ = baum()
+        nach_baum(r, 6)
+        if all(x.startswith("edge=") or ziel(knoten, x) for x in sels) or time.time() > bis:
+            return r, knoten, dienst
+        time.sleep(0.3)
+
+
+def nach_baum(r, code=8):  # Baum lief nach einer Berührung: nichts tun. 6 für Aktionen (lief nicht), 8 für Prüfungen (wait)
+    if r == 8:
+        print(f"agent-adb ui: nothing done (exit {code}), the user touched the phone. Check the screen first.", file=sys.stderr)
+        sys.exit(code)
+
+
+def liste():  # eingeschaltete Bedienungshilfen, ohne leere Einträge
+    r, aus = huelle("settings get secure enabled_accessibility_services")
+    if r:
+        sys.exit(r)
+    return [x for x in aus.strip().split(":") if x and x != "null"]
+
+
+def unsere(x):
+    return x in (DIENST, f"{PKG}/{PKG}.Bedienhilfe")
+
+
+def status():  # direkt, nicht durch die Hülle: fragt nur, ob der Dienst läuft, ohne den Bildschirm zu nehmen
+    return "result=1" in direkt(broadcast("status"))[1]
+
+
+def main(a):
+    if not a or a[0] in ("-h", "--help", "help"):
+        print(__doc__.split("ponytail")[0])
+        return 2
+    global W
+    w, rest = a[0], a[1:]
+    W = w if w in ("on", "off", "tree", "tap", "long", "drag", "wait", "gesture") else ""  # fürs Befehlslog der Hülle
+    if w == "status":
+        da = status()
+        print("active" if da else "not active (enable with `agent-adb ui on`)")
+        return 0 if da else 1
+    # Lesen, ändern, schreiben in einem Shell-Aufruf auf dem Gerät: die Hülle wartet vor `settings put` den Countdown ab (im Halt
+    # bis 10 min), eine vorher gelesene Liste könnte dann TalkBack oder einen Passwort-Manager wieder abschalten
+    eigene = f"{DIENST}|{PKG}/{PKG}.Bedienhilfe"
+    if w == "on":
+        if not any(unsere(x) for x in liste()) or not status():  # anhängen, nie überschreiben
+            r, _ = huelle("l=$(settings get secure enabled_accessibility_services); "
+                          f"case \":$l:\" in *:{DIENST}:*|*:{PKG}/{PKG}.Bedienhilfe:*) ;; "
+                          f"::|:null:) settings put secure enabled_accessibility_services {DIENST};; "
+                          f"*) settings put secure enabled_accessibility_services \"$l:{DIENST}\";; esac; "
+                          "settings put secure accessibility_enabled 1")
+            if r:
+                return r
+        for _ in range(20):
+            if status():
+                print("agent-adb ui: active")
+                return 0
+            time.sleep(0.25)
+        print("agent-adb ui: enabled in settings, but the service did not start. Is the app installed and current?", file=sys.stderr)
+        return 1
+    if w == "off":
+        if any(unsere(x) for x in liste()):
+            r, _ = huelle("l=$(settings get secure enabled_accessibility_services); n=; IFS=:; "
+                          f"for x in $l; do case \"$x\" in {eigene}|null|'') ;; *) n=\"${{n:+$n:}}$x\";; esac; done; "
+                          "settings put secure enabled_accessibility_services \"$n\"")
+            if r:
+                return r
+        print("agent-adb ui: off")
+        return 0
+    if w == "tree":
+        r, knoten, _, xml = baum()
+        if rest[:1] == ["--xml"]:
+            print(xml)
+        else:
+            for k in knoten:
+                if k.get("text") or k.get("content-desc") or k.get("resource-id") or k.get("clickable") == "true" or k.get("scrollable") == "true":
+                    print(zeile(k))
+        return r
+    if w == "wait" and rest:
+        bis = time.time() + float(rest[1] if len(rest) > 1 else 10)
+        while True:
+            r, knoten, _, _ = baum()
+            k = finde(knoten, rest[0])
+            if k:
+                print(zeile(k))
+                return r
+            nach_baum(r)  # berührt und noch nicht da: der Nutzer hat vielleicht woanders hin gewechselt, nicht weiter warten
+            if time.time() > bis:
+                print(f"agent-adb ui: {rest[0]} not found", file=sys.stderr)
+                return 1
+            time.sleep(0.3)
+    if w in ("tap", "long") and rest:
+        r, knoten, dienst = baum_bis(rest[0])
+        k = finde(knoten, rest[0])
+        if not k:
+            print(f"agent-adb ui: {rest[0]} not found", file=sys.stderr)
+            return 1
+        x, y = mitte(k)
+        ms = 60 if w == "tap" else int(rest[1]) if len(rest) > 1 else 800
+        return geste([(x, y, ms)], dienst, f"input tap {x} {y}" if w == "tap" else f"input swipe {x} {y} {x} {y} {ms}")
+    if w == "drag" and len(rest) >= 2:
+        halte = int(next((x.split("=", 1)[1] for x in rest[2:] if x.startswith("hold=")), 300))
+        r, knoten, dienst = baum_bis(*rest[:2])
+        von = ziel(knoten, rest[0])
+        if rest[1].startswith("edge="):
+            breite = max((k["_b"][2] for k in knoten), default=0)
+            hoehe = max((k["_b"][3] for k in knoten), default=0)
+            nach = {"left": (2, von[1]), "right": (breite - 3, von[1]), "top": (von[0], 2), "bottom": (von[0], hoehe - 3)}.get(rest[1][5:]) if von else None
+        else:
+            nach = ziel(knoten, rest[1])
+        if not von or not nach:
+            print(f"agent-adb ui: {rest[0] if not von else rest[1]} not found", file=sys.stderr)
+            return 1
+        if not dienst:
+            print("agent-adb ui: without the service the hold at the target is skipped.", file=sys.stderr)
+        return geste([(*von, 600), (*nach, 400), (*nach, halte)], dienst, f"input draganddrop {von[0]} {von[1]} {nach[0]} {nach[1]} 1000")
+    if w == "gesture" and rest:
+        r, _, dienst, _ = baum()  # Hülle und Fingerprüfung; prüft nebenbei, ob der Dienst läuft
+        nach_baum(r, 6)
+        try:
+            punkte = [tuple(int(float(z)) for z in p.split(",")) for p in rest[0].split(";")]
+            assert all(len(p) == 3 for p in punkte)
+        except (ValueError, AssertionError):
+            print("agent-adb ui: gesture wants \"x,y,ms;x,y,ms;…\"", file=sys.stderr)
+            return 2
+        return geste(punkte, dienst, None)
+    print(__doc__.split("ponytail")[0])
+    return 2
+
+
+if __name__ == "__main__":
+    if not ADB:
+        sys.exit("agent-adb: no real adb on PATH")
+    G = geraet()
+    if not G:
+        sys.exit("agent-adb ui: no device (set DEVICE in ~/.config/agent-adb/config.env or AGENT_ADB_DEVICE)")
+    sys.exit(main(sys.argv[1:]))

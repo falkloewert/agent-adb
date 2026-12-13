@@ -27,6 +27,9 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -142,6 +145,7 @@ private fun Bildschirm() {
     val e = remember { c.getSharedPreferences("einstellungen", Context.MODE_PRIVATE) }
     var stimme by remember { mutableStateOf(e.getBoolean("stimme", true)) }
     var laut by remember { mutableFloatStateOf(e.getInt("lautstaerke", 80).toFloat()) }
+    var wieHandy by remember { mutableStateOf(e.getBoolean("lautstaerke_handy", true)) }
     var zustand by remember { mutableStateOf(RandDienst.aktuell) }
     var overlay by remember { mutableStateOf(darfZeichnen(c)) }
     var melden by remember { mutableStateOf(darfMelden(c)) }
@@ -179,7 +183,7 @@ private fun Bildschirm() {
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Spacer(Modifier.height(24.dp))
-        Held(zustand, zustand?.let { Color(Aussehen.farbe(Aussehen.schema(e), it)) })
+        Held(zustand, zustand?.let { Color(Aussehen.randFarbe(e, it)) })
         Spacer(Modifier.height(16.dp))
         Text(stringResource(R.string.app_name), style = MaterialTheme.typography.displaySmall, fontWeight = FontWeight.Medium)
         Text(stringResource(if (testlauf) R.string.test_running else satz(zustand)), color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -199,7 +203,7 @@ private fun Bildschirm() {
         VerlaufBereich(verlauf, agentDran, alleLaeufe, { alleLaeufe = it }) { offen = it.von }
 
         Kopf(Symbol.lautsprecher, stringResource(R.string.announcements))
-        Zeile(0, 2) {
+        Zeile(0, 3) {
             Icon(Symbol.mikro, null, tint = MaterialTheme.colorScheme.primary)
             Column(Modifier.weight(1f)) {
                 Text(stringResource(R.string.voice))
@@ -211,11 +215,24 @@ private fun Bildschirm() {
                 thumbContent = if (stimme) {{ Icon(Symbol.haken, null, Modifier.size(SwitchDefaults.IconSize)) }} else null,
             )
         }
-        Zeile(1, 2) {
+        Zeile(1, 3) {
+            Icon(Symbol.lautsprecher, null, tint = MaterialTheme.colorScheme.primary)
+            Column(Modifier.weight(1f)) {
+                Text(stringResource(R.string.volume_phone))
+                Klein(stringResource(R.string.volume_phone_summary))
+            }
+            Switch(
+                wieHandy,
+                { wieHandy = it; e.edit().putBoolean("lautstaerke_handy", it).apply() },
+                enabled = stimme,
+                thumbContent = if (wieHandy) {{ Icon(Symbol.haken, null, Modifier.size(SwitchDefaults.IconSize)) }} else null,
+            )
+        }
+        Zeile(2, 3) {
             Column(Modifier.weight(1f)) {
                 Text(stringResource(R.string.volume, laut.toInt()))
                 Klein(stringResource(R.string.volume_summary))
-                Regler(laut, 0f..100f, 10f, stringResource(R.string.quieter), stringResource(R.string.louder), stimme) {
+                Regler(laut, 0f..100f, 10f, stringResource(R.string.quieter), stringResource(R.string.louder), stimme && !wieHandy) {
                     laut = it; e.edit().putInt("lautstaerke", it.toInt()).apply()
                 }
             }
@@ -250,12 +267,15 @@ private fun AussehenSeite(zustand: String?, blasenTest: Boolean, overlay: Boolea
     var hell by remember { mutableStateOf(Aussehen.hell(e)) }
     var groesse by remember { mutableStateOf(e.getString("blase_groesse", null) ?: "m") }
     var zacken by remember { mutableFloatStateOf(Aussehen.zacken(e).toFloat()) }
+    var milchig by remember { mutableStateOf(Aussehen.milchig(e)) }
     var stil by remember { mutableStateOf(e.getString("stil", "wabern")!!) }
+    var randSchema by remember { mutableStateOf(e.getString("schema_rand", null)?.takeIf { it in Aussehen.SCHEMEN } ?: "blase") }
     // Jeder Stil merkt sich Dicke und Stärke selbst (wie RandView sie liest)
     fun dickeVon(s: String) = e.getInt("dicke_$s", e.getInt("dicke", RandDienst.DICKE)).toFloat()
     fun wellenVon(s: String) = e.getInt("wellen_$s", e.getInt("wellen", RandDienst.WELLEN)).toFloat()
     var dicke by remember { mutableFloatStateOf(dickeVon(stil)) }
     var wellen by remember { mutableFloatStateOf(wellenVon(stil)) }
+    var wellenHoehe by remember { mutableIntStateOf(0) }  // Schlicht hat keine Wellen: Platz bleibt frei, die Seite springt nicht
     var beruehrt by remember { mutableStateOf(false) }  // Test „Berührt“: Tipp-Zeichen und 3…1 dauern 5 s
     LaunchedEffect(beruehrt) { if (beruehrt) { delay(5000); beruehrt = false } }
 
@@ -304,17 +324,18 @@ private fun AussehenSeite(zustand: String?, blasenTest: Boolean, overlay: Boolea
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
             Kopf(Symbol.blase, stringResource(R.string.bubble))
             val keks = design == "keks"
-            val blasenZeilen = if (keks) 5 else 4
+            val glas = design == "glas"
+            val blasenZeilen = if (keks) 5 else 4 // Glas: Durchsicht statt Erscheinungsbild (es ist durchsichtig)
             var bn = 0
             Zeile(bn++, blasenZeilen) {
                 Column(Modifier.weight(1f)) {
                     Text(stringResource(R.string.design))
                     Spacer(Modifier.height(8.dp))
-                    Segmente(listOf("keks" to R.string.design_cookie, "kreis" to R.string.design_circle), design) {
+                    Segmente(listOf("keks" to R.string.design_cookie, "kreis" to R.string.design_circle, "glas" to R.string.design_glass), design) {
                         design = it; schema = Aussehen.schema(e, it); e.edit().putString("blase_design", it).apply()
                     }
                     Spacer(Modifier.height(14.dp))
-                    BlasenVorschau(design, schema, hell, zacken.roundToInt())
+                    BlasenVorschau(design, schema, hell, zacken.roundToInt(), milchig)
                 }
             }
             if (keks) Zeile(bn++, blasenZeilen) {
@@ -322,6 +343,16 @@ private fun AussehenSeite(zustand: String?, blasenTest: Boolean, overlay: Boolea
                     Text(stringResource(R.string.teeth, zacken.roundToInt()))
                     Regler(zacken, 5f..16f, 1f, stringResource(R.string.fewer), stringResource(R.string.more)) {
                         zacken = it.roundToInt().toFloat(); e.edit().putInt("zacken_keks", it.roundToInt()).apply()
+                    }
+                }
+            }
+            if (glas) Zeile(bn++, blasenZeilen) {
+                Column(Modifier.weight(1f)) {
+                    Text(stringResource(R.string.glass_mode))
+                    Klein(stringResource(R.string.glass_mode_summary))
+                    Spacer(Modifier.height(8.dp))
+                    Segmente(listOf("milchig" to R.string.glass_frosted, "klar" to R.string.glass_clear), if (milchig) "milchig" else "klar") {
+                        milchig = it == "milchig"; e.edit().putString("glas_modus", it).apply()
                     }
                 }
             }
@@ -335,7 +366,7 @@ private fun AussehenSeite(zustand: String?, blasenTest: Boolean, overlay: Boolea
                     }
                 }
             }
-            Zeile(bn++, blasenZeilen) {
+            if (!glas) Zeile(bn++, blasenZeilen) {
                 Column(Modifier.weight(1f)) {
                     Text(stringResource(R.string.appearance))
                     Spacer(Modifier.height(8.dp))
@@ -356,7 +387,7 @@ private fun AussehenSeite(zustand: String?, blasenTest: Boolean, overlay: Boolea
             Kopf(Symbol.kreis, stringResource(R.string.edge))
             val shader = Build.VERSION.SDK_INT >= 33  // Stil und Wellen gibt es nur mit dem Shader, davor der einfache Strich
             val wellenZeile = shader && stil != "strich"  // der schlichte Strich hat keine Wellen
-            val zeilen = 1 + (if (shader) 1 else 0) + (if (wellenZeile) 1 else 0)
+            val zeilen = 2 + (if (shader) 1 else 0) + (if (wellenZeile) 1 else 0)
             var nr = 0
             if (shader) Zeile(nr++, zeilen) {
                 Column(Modifier.weight(1f)) {
@@ -369,13 +400,22 @@ private fun AussehenSeite(zustand: String?, blasenTest: Boolean, overlay: Boolea
             }
             Zeile(nr++, zeilen) {
                 Column(Modifier.weight(1f)) {
+                    Text(stringResource(R.string.color_scheme))
+                    Spacer(Modifier.height(8.dp))
+                    Schemen(listOf("blase") + Aussehen.DESIGNS.getValue(design), randSchema, wieBlase = schema) {
+                        randSchema = it; e.edit().putString("schema_rand", it).apply()
+                    }
+                }
+            }
+            Zeile(nr++, zeilen) {
+                Column(Modifier.weight(1f)) {
                     Text(stringResource(R.string.thickness, dicke.roundToInt()))
                     Regler(dicke, 2f..40f, 2f, stringResource(R.string.thinner), stringResource(R.string.thicker)) {
                         dicke = it; e.edit().putInt("dicke_$stil", it.roundToInt()).apply()
                     }
                 }
             }
-            if (wellenZeile) Zeile(nr++, zeilen) {
+            if (wellenZeile) Box(Modifier.onSizeChanged { wellenHoehe = it.height }) { Zeile(nr++, zeilen) {
                 Column(Modifier.weight(1f)) {
                     val spikes = stil == "spikes"
                     Text(stringResource(if (spikes) R.string.spikes else R.string.waves, wellen.roundToInt()))
@@ -384,7 +424,7 @@ private fun AussehenSeite(zustand: String?, blasenTest: Boolean, overlay: Boolea
                         wellen = it; e.edit().putInt("wellen_$stil", it.roundToInt()).apply()
                     }
                 }
-            }
+            } } else if (shader) Spacer(Modifier.height(with(LocalDensity.current) { wellenHoehe.toDp() }))
 
             Spacer(Modifier.height(32.dp))
         }
@@ -416,7 +456,7 @@ private fun Segmente(wahl: List<Pair<String, Int>>, gewaehlt: String?, enabled: 
 
 /** Die Blase in den Zuständen arbeitet, Frage, Halt, hängt, liest, wie sie über anderen Apps erscheint. */
 @Composable
-private fun BlasenVorschau(design: String, schema: String, hell: String, zacken: Int) {
+private fun BlasenVorschau(design: String, schema: String, hell: String, zacken: Int, milchig: Boolean) {
     val unendlich = rememberInfiniteTransition()
     val lauf by unendlich.animateFloat(0f, 1f, infiniteRepeatable(tween(LAUF_MS, easing = LinearEasing)))
     val drehung by unendlich.animateFloat(0f, 360f, infiniteRepeatable(tween(8_000, easing = LinearEasing)))  // wie Blase.Knopf
@@ -425,7 +465,7 @@ private fun BlasenVorschau(design: String, schema: String, hell: String, zacken:
         for (z in listOf("arbeitet", "frage", "halt", "haengt", "liest")) {
             BlasenBild(
                 design, Color(Aussehen.farbe(schema, z)), istDunkel, z == "liest", 40.dp, zacken = zacken,
-                lauf = { if (z == "arbeitet" && design == "kreis") lauf else null },
+                lauf = { if (z == "arbeitet" && (design == "kreis" || design == "glas")) lauf else null }, milchig = milchig,
                 drehung = { if (z == "arbeitet" && design == "keks") drehung else 0f },
             ) { tinte ->
                 when (z) {
@@ -440,9 +480,9 @@ private fun BlasenVorschau(design: String, schema: String, hell: String, zacken:
     }
 }
 
-/** Die drei Farbschemas eines Designs als Kacheln mit den Farben je Zustand. */
+/** Die Farbschemas als Kacheln mit den Farben je Zustand, „blase“ zeigt die Farben von wieBlase. */
 @Composable
-private fun Schemen(wahl: List<String>, gewaehlt: String, waehle: (String) -> Unit) {
+private fun Schemen(wahl: List<String>, gewaehlt: String, wieBlase: String = gewaehlt, waehle: (String) -> Unit) {
     val s = MaterialTheme.colorScheme
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         for (k in wahl) {
@@ -455,7 +495,7 @@ private fun Schemen(wahl: List<String>, gewaehlt: String, waehle: (String) -> Un
                 Column(Modifier.padding(vertical = 12.dp, horizontal = 4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                         for (z in listOf("arbeitet", "frage", "halt", "haengt", "fertig"))
-                            Box(Modifier.size(12.dp).clip(RoundedCornerShape(6.dp)).background(Color(Aussehen.farbe(k, z))))
+                            Box(Modifier.size(12.dp).clip(RoundedCornerShape(6.dp)).background(Color(Aussehen.farbe(if (k == "blase") wieBlase else k, z))))
                     }
                     Spacer(Modifier.height(8.dp))
                     Text(stringResource(SCHEMA_NAMEN.getValue(k)), fontSize = 12.sp, maxLines = 1,
@@ -468,7 +508,7 @@ private fun Schemen(wahl: List<String>, gewaehlt: String, waehle: (String) -> Un
 
 private val SCHEMA_NAMEN = mapOf(
     "klassisch" to R.string.scheme_classic, "pastell" to R.string.scheme_pastel,
-    "kraeftig" to R.string.scheme_bold,
+    "kraeftig" to R.string.scheme_bold, "blase" to R.string.scheme_like_bubble,
 )
 
 /** Dicker Regler mit − und + wie bei Essentials. fertig: nach dem Loslassen oder einem Schritt per Knopf. */

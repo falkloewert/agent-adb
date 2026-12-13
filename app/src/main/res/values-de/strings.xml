@@ -4,7 +4,7 @@
     <string name="status_question">Ein Agent wartet auf dich</string>
     <string name="status_pause">Du hast das Gerät, der Agent wartet</string>
     <string name="status_idle">Der Agent macht gerade nichts</string>
-    <string name="status_reading">Ein Agent liest mit, du kannst das Gerät benutzen</string>
+    <string name="status_reading">Ein Agent arbeitet im Hintergrund, du kannst das Gerät benutzen</string>
     <string name="status_stuck">Der Agent meldet sich nicht mehr</string>
     <string name="status_done">Der Agent ist fertig</string>
     <string name="status_working">Ein Agent arbeitet gerade</string>
@@ -17,6 +17,8 @@
     <string name="announcements">Ansage</string>
     <string name="voice">Stimme</string>
     <string name="voice_summary">Start, Frage und Ende ansagen</string>
+    <string name="volume_phone">Wie Handy</string>
+    <string name="volume_phone_summary">Nimmt die Medienlautstärke des Handys, aus: eigene unten</string>
     <string name="volume">Lautstärke: %1$d %%</string>
     <string name="volume_summary">Als Medienton, kommt bei „Nicht stören“ durch</string>
     <string name="quieter">Leiser</string>
@@ -31,14 +33,20 @@
     <string name="design">Design</string>
     <string name="design_cookie">Keks</string>
     <string name="design_circle">Kreis</string>
+    <string name="design_glass">Glas</string>
+    <string name="glass_mode">Glas</string>
+    <string name="glass_mode_summary">Milchig ist besser lesbar, klar zeigt mehr vom Hintergrund. Die Unschärfe zeigt sich erst an der Blase über anderen Apps</string>
+    <string name="glass_frosted">Milchig</string>
+    <string name="glass_clear">Klar</string>
     <string name="teeth">Zacken: %1$d</string>
     <string name="fewer">Weniger</string>
     <string name="more">Mehr</string>
     <string name="color_scheme">Farbschema</string>
-    <string name="color_scheme_summary">Gilt auch für den Rand. Die Bedeutung bleibt: blau arbeitet, orange fragt, violett Halt, rot hängt, grün fertig</string>
+    <string name="color_scheme_summary">Die Bedeutung bleibt: blau arbeitet, orange fragt, violett Halt, rot hängt, grün fertig</string>
     <string name="scheme_classic">Klassisch</string>
     <string name="scheme_pastel">Pastell</string>
     <string name="scheme_bold">Kräftig</string>
+    <string name="scheme_like_bubble">Wie Blase</string>
     <string name="appearance">Erscheinungsbild</string>
     <string name="appearance_system">System</string>
     <string name="appearance_light">Hell</string>
@@ -48,7 +56,7 @@
     <string name="size_medium">Mittel</string>
     <string name="size_large">Groß</string>
     <string name="state_countdown">Countdown</string>
-    <string name="state_reading">Liest</string>
+    <string name="state_reading">Hintergrund</string>
     <string name="state_pause">Halt</string>
     <string name="state_stuck">Hängt</string>
     <string name="state_touched">Berührt</string>
@@ -126,7 +134,7 @@
     <string name="halts_value">%1$d×, zusammen %2$s</string>
     <string name="questions">Fragen an dich</string>
     <string name="commands">Befehle</string>
-    <string name="commands_reading">Lesen (Screenshots, Abfragen)</string>
+    <string name="commands_reading">Hintergrund (Installieren, Dateien, Logs)</string>
     <string name="commands_none">Keine Befehle</string>
     <string name="commands_note">Nur Befehlsnamen, nie Eingaben.</string>
     <string name="open_chat">Im Chat öffnen</string>
@@ -134,4 +142,6 @@
     <string name="dur_min">%1$d Min.</string>
     <string name="dur_h_only">%1$d Std.</string>
     <string name="dur_h">%1$d Std. %2$d Min.</string>
+    <string name="bedienhilfe_name">Agent ADB: schneller bedienen</string>
+    <string name="bedienhilfe_text">Optional. Ein Agent, den du mit agent-adb gestartet hast, liest damit die Elemente des Bildschirms und tippt oder wischt sie direkt, viel schneller als per Screenshot. Er handelt nur auf Anfrage des Agenten über adb, Rand und Blase bleiben wie bisher. Hier jederzeit abschaltbar.</string>
 </resources>

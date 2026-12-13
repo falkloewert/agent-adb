@@ -1,6 +1,7 @@
 package io.github.falkloewert.agentadb
 
 import androidx.compose.ui.res.stringResource
+import android.app.Dialog
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -9,6 +10,13 @@ import android.content.SharedPreferences
 import android.animation.ValueAnimator
 import android.view.animation.DecelerateInterpolator
 import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.view.ContextThemeWrapper
+import android.view.View
 import android.graphics.Rect
 import android.media.AudioManager
 import android.net.Uri
@@ -107,6 +115,7 @@ import kotlinx.coroutines.delay
 import java.io.File
 import java.util.function.Consumer
 import java.util.function.IntSupplier
+import kotlin.math.atan2
 import kotlin.math.hypot
 
 /** Schwebende Blase, solange ein Agent arbeitet (RandDienst mit fid). Stil wie die Island von sameerasw/essentials:
@@ -120,7 +129,7 @@ import kotlin.math.hypot
  *  Blase den Agenten selbst (<fid>:stop).
  *  Anruf (auch Video- und Internet-Anrufe, AudioManager-Modus) und Bildschirm aus halten von selbst an, eingeklappt, damit
  *  der Anruf frei bleibt. Eingeklappt im Halt heißt ▶ direkt „Weiter“, das Feld öffnet nur der eigene Tipp des Nutzers auf die Blase.
- *  Tipps des Agenten (`input tap`: Geräte-ID -1, „Virtual“) halten nicht an.
+ *  Tipps des Agenten (`input tap` und Gesten der Bedienungshilfe: Geräte-ID -1, „Virtual“) halten nicht an.
  *  Finger des Nutzers anderswo (ACTION_OUTSIDE mit echter Geräte-ID; der Druck
  *  kommt bei fremden Fenstern als 0): Zeit nach files/finger, die adb-Hülle wartet bis 5 s danach und lässt den Agenten
  *  den Bildschirm prüfen. Die Blase zeigt 2 s ein Tipp-Zeichen, dann 3…1.
@@ -165,14 +174,50 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
     private var hell by mutableStateOf(Aussehen.hell(ein))
     private var groesse by mutableIntStateOf(Aussehen.groesse(ein))
     private var zacken by mutableIntStateOf(Aussehen.zacken(ein))
+    private var milchig by mutableStateOf(Aussehen.milchig(ein))
     private val neu = SharedPreferences.OnSharedPreferenceChangeListener { e, _ -> // Feld: Android hält den Hörer nur schwach
-        design = Aussehen.design(e); schema = Aussehen.schema(e); hell = Aussehen.hell(e); zacken = Aussehen.zacken(e)
+        val vorher = design to milchig
+        design = Aussehen.design(e); schema = Aussehen.schema(e); hell = Aussehen.hell(e); zacken = Aussehen.zacken(e); milchig = Aussehen.milchig(e)
         if (groesse != Aussehen.groesse(e)) {
             val rechts = x >= c.resources.displayMetrics.widthPixels - breite() // rechts angedockt: bleibt am Rand
             groesse = Aussehen.groesse(e)
             if (rechts) x = c.resources.displayMetrics.widthPixels - breite()
             if (da) lage()
+        } else if (da && vorher != (design to milchig)) lage() // Glas an oder aus, Unschärfe nachführen
+    }
+
+    // Glas: Den Bildschirm hinter der Blase darf ein Overlay nicht lesen, das System kann ihn aber hinter einem eigenen Fenster
+    // weichzeichnen (Window.setBackgroundBlurRadius, ab Android 12, nur über ein Window, darum ein Dialog). Diese Unterlage
+    // liegt unter der Blase, so groß wie ihr Kreis, nimmt keine Berührung an und folgt ihr. Als halbe Pille ragt sie über den
+    // Rand (FLAG_LAYOUT_NO_LIMITS), sichtbar bleibt der Teil im Bild. Akkusparmodus und manche Geräte schalten Unschärfe ab:
+    // dann zeichnet das Glas Milchglas (weich = false), die Unterlage bleibt mit Radius 0. Angelegt wird sie nur vor der Blase
+    // oder, solange weder die Karte offen ist noch gezogen wird: sonst müsste die Blase neu hinzu und läge über der Karte bzw.
+    // verlöre den Finger.
+    private var weich by mutableStateOf(Build.VERSION.SDK_INT >= 31 && wm.isCrossWindowBlurEnabled)
+    private val weichHoerer = Consumer<Boolean> { weich = it; if (da) lage() }
+    private var unterlage: Dialog?
+        get() = Companion.unterlage
+        set(d) { Companion.unterlage = d }
+    private var unterlageRadius = -1
+    // Licht des Glases kommt von einer festen Stelle der Welt: neigt man das Handy, wandern die Lichter auf der Kante (wie bei
+    // Apple). Schwerkraft-Sensor nur, solange Glas zu sehen ist; flach auf dem Tisch bleibt das Licht oben links
+    private var neigung by mutableFloatStateOf(0f)
+    private var gedrueckt by mutableStateOf(false) // Finger auf der Blase: Glas leuchtet auf
+    private val sensoren = c.getSystemService(SensorManager::class.java)
+    private val schwerkraft = object : SensorEventListener {
+        override fun onSensorChanged(e: SensorEvent) {
+            val (gx, gy) = e.values
+            val ziel = if (hypot(gx, gy) < 3f) 0f else (Math.toDegrees(atan2(gx, gy).toDouble()).toFloat()).coerceIn(-70f, 70f)
+            neigung += (ziel - neigung) * 0.2f // geglättet, sonst zittert das Licht
         }
+        override fun onAccuracyChanged(s: Sensor?, a: Int) {}
+    }
+    private var lichtAn = false
+    private fun lichtFolgt(an: Boolean) {
+        if (an == lichtAn) return
+        val g = sensoren?.getDefaultSensor(Sensor.TYPE_GRAVITY) ?: return
+        lichtAn = an
+        if (an) sensoren.registerListener(schwerkraft, g, SensorManager.SENSOR_DELAY_UI) else { sensoren.unregisterListener(schwerkraft); neigung = 0f }
     }
     private var stoppen by mutableStateOf(false) // Auswahl in der Pause-Karte: Stoppen statt Fortsetzen
     private val uhr = Handler(Looper.getMainLooper())
@@ -236,7 +281,7 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
         view.vorher = Ziehen()
     }
 
-    /** Test aus den Einstellungen: zeigt, was eine Berührung außerhalb der Blase auslöst. */
+    /** Berührung außerhalb der Blase: Test aus den Einstellungen oder der Finger liegt noch (adb-Hülle, --ez finger true). */
     fun beruehrt() { fingerSeit = SystemClock.elapsedRealtime() }
 
     /** Zustand vom RandDienst (liest, arbeitet, gleich, frage, leerlauf, haengt, halt). */
@@ -257,10 +302,11 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
         frage = null
         zustand = z
         if (!offen) fokus(false)
+        if (!da) neu.onSharedPreferenceChanged(ein, null) // seit weg() kann sich das Aussehen geändert haben
         lage()
         if (Build.VERSION.SDK_INT >= 31 && !da) audio.addOnModeChangedListener(c.mainExecutor, anruf)
+        if (Build.VERSION.SDK_INT >= 31 && !da) wm.addCrossWindowBlurEnabledListener(c.mainExecutor, weichHoerer)
         if (!da) c.registerReceiver(aus, IntentFilter(Intent.ACTION_SCREEN_OFF))
-        if (!da) neu.onSharedPreferenceChanged(ein, null) // seit weg() kann sich das Aussehen geändert haben
         if (!da) ein.registerOnSharedPreferenceChangeListener(neu)
         da = true
         pruefeAnruf()
@@ -273,14 +319,19 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
 
     fun weg() {
         haltEndet()
+        if (unterlage != null) RandDienst.log("unterlage weg")
+        lichtFolgt(false)
+        unterlage?.dismiss(); unterlage = null // auch ohne da: blieb sonst als weicher Fleck auf dem Bildschirm stehen
         if (!da) return
         if (Build.VERSION.SDK_INT >= 31) audio.removeOnModeChangedListener(anruf)
+        if (Build.VERSION.SDK_INT >= 31) wm.removeCrossWindowBlurEnabledListener(weichHoerer)
         c.unregisterReceiver(aus)
         ein.unregisterOnSharedPreferenceChangeListener(neu)
         andocken?.cancel()
         wm.removeView(view)
         if (karteDa) wm.removeView(karte)
         karteDa = false
+        fokus(false) // sonst ist die Karte der nächsten Sitzung sofort fokussierbar und nimmt der App darunter Tastatur und Zwischenablage
         da = false
         offen = false
         gross = false
@@ -311,6 +362,7 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
         val t0 = SystemClock.uptimeMillis()
         if (offen) gross = true
         fenster()
+        unterlegen()
         if (da) wm.updateViewLayout(view, p) else wm.addView(view, p)
         if (gross && !karteDa) wm.addView(karte, pk) else if (!gross && karteDa) wm.removeView(karte)
         val wechsel = gross != karteDa || !da
@@ -331,6 +383,48 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
             else -> x
         }
         p.y = y
+    }
+
+    /** Unschärfe-Unterlage fürs Glas an die Lage der Blase (siehe weich); neu angelegt kommt sie unter die Blase. */
+    private fun unterlegen(neuDarf: Boolean = !gross) {
+        lichtFolgt(design == "glas") // auch ohne Unschärfe (Milchglas)
+        if (Build.VERSION.SDK_INT < 31 || design != "glas") { unterlage?.dismiss(); unterlage = null; return }
+        if (unterlage == null && da && !neuDarf) return
+        val g = px(groesse)
+        val w = c.resources.displayMetrics.widthPixels
+        val pille = Math.round(groesse * 0.6f * dp) // Breite der halben Pille, ihr Kreis steckt zum Teil im Rand
+        // Ganz: wie das System das Blasenfenster in den Bildschirm schiebt (es hat kein FLAG_LAYOUT_NO_LIMITS)
+        val mitte = when (halb) { 1 -> w - pille + g / 2; -1 -> pille - g / 2; else -> p.x.coerceIn(0, w - breite()) + px(RAND) + g / 2 }
+        val oben = p.y.coerceIn(0, maxOf(0, c.resources.displayMetrics.heightPixels - breite())) + px(RAND)
+        val d = unterlage ?: Dialog(ContextThemeWrapper(c, android.R.style.Theme_Translucent_NoTitleBar)).apply {
+            setContentView(View(context))
+            setCancelable(false)
+            window!!.apply {
+                setType(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY)
+                // die Form der Unschärfe kommt aus dem Hintergrund (Ecken der Umrisslinie): ein Kreis, fast durchsichtig
+                setBackgroundDrawable(GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(0x01FFFFFF) })
+                clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS)
+                setWindowAnimations(0)
+            }
+            unterlageRadius = -1
+        }
+        val f = d.window!!
+        f.attributes = f.attributes.apply {
+            gravity = Gravity.TOP or Gravity.START; width = g; height = g; x = mitte - g / 2; y = oben
+            // dieselben Koordinaten wie das Blasenfenster: der Dialog zählt sonst ab Oberkante Bildschirm statt Statusleiste
+            fitInsetsTypes = p.fitInsetsTypes; fitInsetsSides = p.fitInsetsSides
+            flags = flags and (WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_INSET_DECOR).inv()
+        }
+        val radius = if (weich) Math.round(Aussehen.unschaerfe(milchig) * dp) else 0
+        if (radius != unterlageRadius) { f.setBackgroundBlurRadius(radius); unterlageRadius = radius }
+        if (unterlage == null) {
+            unterlage = d
+            d.show()
+            RandDienst.log("unterlage neu")
+            if (da) { wm.removeView(view); wm.addView(view, p) } // die Blase muss über ihr liegen
+        }
     }
 
     private var andocken: ValueAnimator? = null
@@ -449,7 +543,8 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
             if (offen) return false
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    agent = e.deviceId == KeyCharacterMap.VIRTUAL_KEYBOARD // von adb eingeschleust
+                    agent = e.deviceId == KeyCharacterMap.VIRTUAL_KEYBOARD // von adb eingeschleust, auch Gesten der Bedienungshilfe
+                    gedrueckt = !agent
                     RandDienst.log("tipp ab x=${e.rawX.toInt()} y=${e.rawY.toInt()} geraet=${e.deviceId} zustand=$zustand")
                     schreibe("beruehrung", "geraet=${e.deviceId} name=${e.device?.name?.replace(' ', '_') ?: "-"} druck=${e.pressure}\n")
                     magnet = andocken?.isRunning == true
@@ -485,9 +580,11 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
                     if (versteckt != vorher) RandDienst.log("blase ${if (versteckt == 0) "ganz" else "halb"} beim ziehen")
                     fenster()
                     wm.updateViewLayout(view, p)
+                    unterlegen(neuDarf = false)
                 }
-                MotionEvent.ACTION_CANCEL -> if (zieht || magnet) { zieht = false; loslassen() } // Systemgeste: nicht jenseits des Rands liegen lassen
+                MotionEvent.ACTION_CANCEL -> { gedrueckt = false; if (zieht || magnet) { zieht = false; loslassen() } } // Systemgeste: nicht jenseits des Rands liegen lassen
                 MotionEvent.ACTION_UP -> {
+                    gedrueckt = false
                     // ponytail: ein Tipp des Agenten auf die Blase geht verloren, kommt nicht zur App darunter
                     RandDienst.log("tipp auf ${if (zieht) "gezogen" else if (agent && !halt) "agent" else "blase"}")
                     if (zieht) { loslassen(); return true }
@@ -592,9 +689,13 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
             BlasenBild(
                 design, farbe, dunkel(hell), zustand == "liest", groesse.dp, zacken = zacken, halb = h,
                 // Der Keks dreht sich beim Arbeiten, seine Kante zeigt nur den Timer im Halt; der Kreis zeigt alles am Bogen
-                lauf = { if (zustand == "arbeitet" && design == "kreis") lauf else null },
-                fuell = { when (zustand) { "gleich" -> if (design == "kreis") fuell else null; "halt" -> haltRest; else -> null } },
-                drehung = { if (dreht) drehung else 0f }, skala = { wachsen }, // als Pille drehen die Zacken weiter
+                // Glas: die Lichtpunkte der Kante wandern, der Countdown füllt sie, der Halt-Timer nimmt die Tönung zurück
+                lauf = { if (zustand == "arbeitet" && (design == "kreis" || design == "glas")) lauf else null },
+                fuell = { when (zustand) { "gleich" -> if (design != "keks") fuell else null; "halt" -> if (design == "glas") null else haltRest; else -> null } },
+                rest = { if (zustand == "halt") haltRest else 1f }, milchig = milchig, weich = weich,
+                licht = { neigung }, gedrueckt = { gedrueckt },
+                // als Pille drehen die Zacken weiter; das Glas wächst nicht mit der Stimme, seine Unterlage könnte nicht mit
+                drehung = { if (dreht) drehung else 0f }, skala = { if (design == "glas") 1f else wachsen },
             ) { tinte ->
                 when {
                     tippt && finger < 0 -> Tippen(tinte, (24 * m).dp)
@@ -743,7 +844,9 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
     companion object {
         private const val RAND = 20 // dp um die Blase im Fenster
         const val PAUSE_MAX = 10 * 60_000L // länger hält niemand an: dann stoppt der Agent, später neu starten
-        private var aktiv: Blase? = null // für Antwort.java: Knöpfe der Meldung „Agent pausiert“
+        private var aktiv: Blase? = null
+        // Unschärfe-Unterlage fürs Glas: eine je Prozess, damit keine Blase eine fremde liegen lässt (ein Fleck blieb stehen)
+        private var unterlage: Dialog? = null // für Antwort.java: Knöpfe der Meldung „Agent pausiert“
         @JvmStatic fun ausMeldung(antwort: String) = aktiv?.ausMeldung(antwort)
         @JvmStatic fun imHalt() = aktiv != null
     }

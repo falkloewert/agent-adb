@@ -35,6 +35,7 @@ Claude Code asks before each new kind of command. You can allow `agent-adb` perm
 | Android app (`app/`) | Draws edge and bubble, shows questions and notifications, plays announcements. No internet permission. APK on the [releases page](https://github.com/falkloewert/agent-adb/releases). |
 | `agent-adb` (`bin/`) | Starts and ends a session (`start`, `end`), asks questions (`ask`), holds the lock between agent sessions. |
 | `agent-adb adb …` | While a session runs, every adb command through this wrapper sends a heartbeat to the app and first checks whether you paused, cancelled or touched the screen. Outside a session it passes commands through to the real adb. |
+| `agent-adb ui …` | Reads the elements on screen and taps, long-presses or drags them by text or id. Fast with the app's optional accessibility service (`agent-adb ui on`), otherwise through uiautomator. Goes through the same wrapper. |
 | Skills | `control-phone` (how to drive the phone), `setup-phone` (first-time setup). |
 
 Configuration (optional) lives in `~/.config/agent-adb/config.env`: `DEVICE` (device serial or `ip:port`, otherwise the only connected device), `LANGUAGE` (`en` or `de`, language on the phone), `PIPER` and `VOICE` (Piper binary and voice model), and five ntfy values. Details in the [control-phone skill](skills/control-phone/SKILL.md).
@@ -67,7 +68,7 @@ The release APK is built from `app/`. To build it yourself you need JDK 17, the 
 
 ## Security
 
-adb is full access to the phone. Only authorize computers you trust, keep wireless adb off public Wi-Fi (a private network or a VPN such as Tailscale is safer), and revoke USB debugging authorizations in developer options when you stop using it. Some banking apps refuse to run while developer options are on.
+adb is full access to the phone. The optional accessibility service adds nothing adb could not already do; it only answers requests that come over adb (the receiver requires the `DUMP` permission: the adb shell has it, normal apps do not; some preinstalled system apps may) and has no event handling of its own. Only authorize computers you trust, keep wireless adb off public Wi-Fi (a private network or a VPN such as Tailscale is safer), and revoke USB debugging authorizations in developer options when you stop using it. Some banking apps refuse to run while developer options are on, or while an accessibility service is enabled: turn it off with `agent-adb ui off`.
 
 Tip for wireless use: leave "Wireless debugging" off day to day (Android asks about it in every new Wi-Fi) and let `adb tcpip 5555` carry the connection. After a phone restart you tap the developer tile "Wireless debugging" once so the agent can reopen port 5555; the steps are in the [setup-phone skill](skills/setup-phone/SKILL.md).
 
