@@ -33,6 +33,8 @@ curl -fLo "$apk" https://github.com/falkloewert/agent-adb/releases/latest/downlo
 adb install -r "$apk"
 ```
 
+Xiaomi/HyperOS asks on the phone to confirm "Install via USB" and the prompt times out after about 10 s. `adb install` fails with `INSTALL_FAILED_USER_RESTRICTED`: ask the user to watch the phone screen and confirm the prompt, then run `adb install` again.
+
 The download fails: show the user the [releases page](https://github.com/falkloewert/agent-adb/releases). The release notes name the signing certificate's SHA-256.
 
 ## 3. Grant permissions

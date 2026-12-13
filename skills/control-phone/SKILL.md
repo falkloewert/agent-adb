@@ -65,5 +65,7 @@ In `~/.config/agent-adb/config.env` (mode 600, `KEY=value` lines):
 ## Pitfalls
 
 - `adb shell input text` with Gboard adds a space after every period. Check the field afterwards with `uiautomator dump`.
+- Xiaomi/HyperOS: `adb install` fails with `INSTALL_FAILED_USER_RESTRICTED` when nobody confirms the "Install via USB" prompt on the phone within about 10 s. Ask the user to watch the screen (`agent-adb ask`), then repeat the install.
+- Cleaning up the home screen: use the launcher's own multi-select mode before dragging icons one by one (HyperOS: long-press an icon, tick several, also inside folders, then "Group" or move them together). Each drag costs a dump and a gesture; one batch move replaces dozens.
 - Never re-pair a device that only lost its connection: pairing survives. Re-pair only on `failed to authenticate`.
 - `cmd notification post` is no substitute for the app's notifications: Android blocks heads-up pop-ups for the Shell app.
