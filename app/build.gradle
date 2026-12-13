@@ -11,8 +11,8 @@ android {
         applicationId "io.github.falkloewert.agentadb"
         minSdk 30
         targetSdk 36
-        versionCode 4
-        versionName "0.3.0"
+        versionCode 5
+        versionName "0.3.1"
     }
     signingConfigs {
         // Fester Debug-Schlüssel (nur in der Entwicklung vorhanden), damit `adb install -r` jede neue Testversion über die alte legt.

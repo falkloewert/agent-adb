@@ -98,6 +98,23 @@ LOGDIR = Path.home() / ".local/state/agent-adb"  # Befehlslog der Hülle, auch Q
 WARTETE = 0  # s in der Warteschlange vor diesem `start`
 
 
+# Wächter auf dem Handy: Die Blase sieht nur, dass ein Finger aufsetzt, die Hülle nur bei einem adb-Befehl, ob er noch liegt.
+# Denkt der Agent, liefe der Countdown der Blase ab, obwohl der Nutzer noch wischt oder hält. Darum prüft dieser Wächter nach
+# jeder Berührung (neue files/finger) halbsekündlich dumpsys input; solange ein echter Finger liegt (Geräte-ID >= 0, nicht
+# input/Gesten mit -1), schreibt er die Zeit nach files/finger (die Hülle wartet bis 5 s danach) und lässt die Blase das
+# Tipp-Zeichen zeigen (erst .w, dann umbenennen wie die App: nie halb gelesen). Läuft als Shell auf dem Handy, ohne Netz; endet, wenn files/waechter nicht mehr seine Kennung hat
+# (`end`, nächster `start`) oder nach 3 h.
+def waechter_start(kennung):
+    unten = "dumpsys input | sed -n '/TouchStatesByDisplay/,/CursorStatesByDisplay/p' | grep -qE 'DeviceId[(][0-9]|DeviceStates=[0-9]'"
+    skript = (f"D={APPDIR}; echo {kennung} > $D/waechter; alt=$(stat -c %Y $D/finger 2>/dev/null); u=0; n=0; "
+              f"while [ \"$(cat $D/waechter 2>/dev/null)\" = {kennung} ] && [ $n -lt 21600 ]; do n=$((n+1)); sleep 0.5; "
+              "m=$(stat -c %Y $D/finger 2>/dev/null); [ \"$m\" = \"$alt\" ] && [ $u = 0 ] && continue; "
+              f"if {unten}; then u=1; date +%s > $D/finger.w && mv -f $D/finger.w $D/finger; "
+              "am start-foreground-service -n io.github.falkloewert.agentadb/.RandDienst --ez finger true >/dev/null 2>&1; "
+              "else u=0; fi; alt=$(stat -c %Y $D/finger 2>/dev/null); done")
+    adb(f"nohup sh -c {shlex.quote(skript)} >/dev/null 2>&1 </dev/null &")
+
+
 def adb(*args, timeout=15):  # Handy weg: Meldung kommt trotzdem
     try:
         return subprocess.run(["adb", "-s", D, "shell", *args], capture_output=True, text=True, timeout=timeout).stdout.strip()
@@ -786,6 +803,7 @@ def main(a):
         lauf = (sperre()["besitzer"] or {}).get("seit", time.time())  # Kennung des Laufs im Verlauf (Beginn laut Sperre)
         START.write_text(json.dumps({"fid": fid, "seit": int(time.time()), "liest": True, "was": a[1] if len(a) > 1 else "", "lauf": lauf}))
         adb("rm", "-f", APPDIR + "/anweisung")  # alte Anweisung gilt nicht
+        waechter_start(fid)
         ereignis("start", seit=lauf, zweck=a[1] if len(a) > 1 else "", name=programm(), wartete=int(WARTETE))
         rand("liest")
         t, seit_text = seit()
@@ -860,6 +878,7 @@ def main(a):
         verlauf_schicken(frei=True)  # vor Rand und Freigabe: sonst zeigt die App kurz „nicht abgemeldet“ bzw. überschreibt einen Nachfolger
         for f in (STAND, PULS, START):
             f.unlink(missing_ok=True)
+        adb("rm", "-f", APPDIR + "/waechter")  # beendet den Wächter
         if abgebrochen:
             rand("aus", T("Abgebrochen. Das Gerät ist wieder frei.", "Cancelled. The device is free again."))
             meldung(4, T("🛑 Agent abgebrochen", "🛑 Agent cancelled"), T("Du hast den Lauf abgebrochen. Gerät ist wieder frei.", "You cancelled the run. The device is free again."))

@@ -90,8 +90,8 @@ def finger(a):  # (letzte Berührung des Nutzers, jetzt), beides Uhr des Handys 
 
 FINGER = f"echo finger $(cat {D}/finger 2>/dev/null) jetzt $(date +%s)"
 # Liegt gerade ein echter Finger auf dem Bildschirm? Eingeschleuste Tipps haben DeviceId(-1)
-# ponytail: Format von dumpsys input aus Android 17 (Pixel), ältere Formate zählen nie als „liegt“ (dann wie vorher nur der Anfang)
-UNTEN = "; echo unten $(dumpsys input | sed -n '/TouchStatesByDisplay/,/CursorStatesByDisplay/p' | grep -c 'DeviceId([0-9]')"
+# Formate: Android 17 `DeviceId(3):[touchingPointers…`, Android 16 (HyperOS) `mDeviceStates=8:[…`; ponytail: andere zählen nie als „liegt“ (dann wie vorher nur der Anfang)
+UNTEN = "; echo unten $(dumpsys input | sed -n '/TouchStatesByDisplay/,/CursorStatesByDisplay/p' | grep -cE 'DeviceId[(][0-9]|DeviceStates=[0-9]')"
 
 
 LESEN = {"dumpsys", "getprop", "cat", "ls", "grep", "head", "tail", "wc", "stat", "date", "echo", "printf", "test", "[", "ps",

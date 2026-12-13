@@ -138,7 +138,11 @@ import kotlin.math.hypot
  *  Fokus (Tastatur) nur, solange der Nutzer ins Textfeld tippt: sonst kämen Zurück-Taste und Eingaben der App darunter nicht an. */
 class Blase(private val c: Context, private val melden: Consumer<String>) : LifecycleOwner, SavedStateRegistryOwner {
     @JvmField var fid: String? = null
-    private val wm = c.getSystemService(WindowManager::class.java)
+    // Blase über der Bedienungshilfe, wenn sie an ist: dann auch in den Einstellungen sichtbar (Bedienhilfe.ebene).
+    // ponytail: Karte und Glas-Unterlage bleiben App-Overlays (über einem Bedienungshilfe-Overlay läge die Tastatur darunter),
+    // in den Einstellungen fehlen sie also; Halt und Frage gehen dort über die Meldung. Nachbessern, wenn das stört.
+    private val ebene = Bedienhilfe.ebene(c)
+    private val wm = ebene.getSystemService(WindowManager::class.java)
     private val audio = c.getSystemService(AudioManager::class.java)
     private val dp = c.resources.displayMetrics.density
     private var x = c.resources.displayMetrics.widthPixels - px(Aussehen.groesse(c.getSharedPreferences("einstellungen", Context.MODE_PRIVATE)) + 2 * RAND)
@@ -240,7 +244,7 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
 
     private val p = WindowManager.LayoutParams(
         WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
-        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+        Bedienhilfe.typ(ebene),
         WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
             WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
         PixelFormat.TRANSLUCENT,

@@ -43,7 +43,7 @@ Set a Bash timeout of at least 300000 ms on adb commands that change something (
 
 - The bubble floats on the right side. Your own `input tap` or `ui tap` on it is ignored: if your target lies underneath, check with `agent-adb ui tree` first (the tree never contains the bubble).
 - Edge colours: none + grey eye reading, blue working, blue blinking about to start, white idle (20 s without adb, the user may briefly use the phone), purple the user has the phone, red stuck (5 min without adb), orange question, green done. Purple and orange blink three times, then only the bubble shows the state (some apps, e.g. password managers, reject taps while any overlay is visible).
-- Android hides third-party overlays inside the system Settings app: there the wrapper cannot see the user's touches, questions arrive as a loud notification.
+- Android hides third-party overlays inside the system Settings app. With the accessibility service on (`agent-adb ui on`) the edge and bubble stay visible there and touches still count; only the expanded card is missing, so questions arrive as a loud notification. Without it the wrapper cannot see the user's touches there.
 - If a foreign app suddenly is in front or a tap misses its target, the user may have used the phone: ask with `agent-adb ask "Did you use the phone?"` instead of tapping on.
 - After every screenshot the screen flashes white once.
 

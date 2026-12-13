@@ -21,6 +21,15 @@ import java.util.function.Consumer;
 public class Bedienhilfe extends AccessibilityService {
     static volatile Bedienhilfe da; // null: nicht freigegeben oder (noch) nicht verbunden
 
+    /** Fenster für Rand und Blase: mit Bedienungshilfe über deren WindowManager als Bedienungshilfe-Overlay, das Android auch
+     *  über Seiten zeigt, die fremde Overlays ausblenden (Einstellungen, Paketinstaller, HIDE_NON_SYSTEM_OVERLAY_WINDOWS);
+     *  ohne wie bisher als App-Overlay. Gilt für ein Fenster ab dem Anlegen, ein Wechsel mitten im Lauf kommt beim nächsten an. */
+    static android.content.Context ebene(android.content.Context c) { Bedienhilfe b = da; return b != null ? b : c; }
+    static int typ(android.content.Context ebene) {
+        return ebene instanceof Bedienhilfe ? android.view.WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+                : android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY;
+    }
+
     @Override protected void onServiceConnected() { da = this; RandDienst.log("bedienhilfe an"); }
     @Override public boolean onUnbind(android.content.Intent i) { da = null; RandDienst.log("bedienhilfe aus"); return super.onUnbind(i); }
     @Override public void onDestroy() { da = null; super.onDestroy(); }

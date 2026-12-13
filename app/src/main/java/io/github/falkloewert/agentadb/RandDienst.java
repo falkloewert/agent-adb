@@ -123,9 +123,10 @@ public class RandDienst extends Service {
         if (view == null) {
             view = new RandView(this);
             view.setVisibility(View.GONE); // zeige() lässt ihn von der Kante her wachsen
+            android.content.Context ebene = Bedienhilfe.ebene(this);
             WindowManager.LayoutParams p = new WindowManager.LayoutParams(
                     WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
-                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    Bedienhilfe.typ(ebene),
                     WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                             | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
                             | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
@@ -133,7 +134,7 @@ public class RandDienst extends Service {
             p.alpha = 0.8f; // mehr blockiert ab Android 12 Berührungen darunter
             p.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
             p.setFitInsetsTypes(0); // sonst endet der Rand über der Navigationsleiste
-            getSystemService(WindowManager.class).addView(view, p);
+            ebene.getSystemService(WindowManager.class).addView(view, p);
         }
         if (blase == null) blase = new Blase(this, this::vonBlase);
         blase.fid = intent.getStringExtra("fid"); // ohne fid (kein agent-adb start) keine Blase, auch keine alte
