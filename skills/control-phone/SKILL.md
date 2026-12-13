@@ -10,6 +10,10 @@ The plugin puts one command on your PATH: `agent-adb`. It controls the session (
 
 No device connected (`adb devices` is empty or shows `offline`/`unauthorized`): run skill setup-phone or ask the user. Several devices: set `DEVICE=<serial or ip:port>` in `~/.config/agent-adb/config.env` or per call (`AGENT_ADB_DEVICE=… agent-adb …`); `agent-adb adb` then targets that device unless you pass `-s`.
 
+## Device-specific notes
+
+Phone makers change Android in ways that matter for adb. Once per device: `adb shell getprop ro.product.manufacturer` and `ro.product.model`, then read only the matching file in [devices/](devices/) (one per device family, e.g. `xiaomi-hyperos.md`). No matching file: this skill alone is enough.
+
 ## Show the user that you are on the phone
 
 1. Before the first action: `agent-adb start "<what you are doing>"`. It is quiet: a grey bubble with an eye, no edge, notification "Agent is reading". The user may keep using the phone.
@@ -65,7 +69,5 @@ In `~/.config/agent-adb/config.env` (mode 600, `KEY=value` lines):
 ## Pitfalls
 
 - `adb shell input text` with Gboard adds a space after every period. Check the field afterwards with `uiautomator dump`.
-- Xiaomi/HyperOS: `adb install` fails with `INSTALL_FAILED_USER_RESTRICTED` when nobody confirms the "Install via USB" prompt on the phone within about 10 s. Ask the user to watch the screen (`agent-adb ask`), then repeat the install.
-- Cleaning up the home screen: use the launcher's own multi-select mode before dragging icons one by one (HyperOS: long-press an icon, tick several, also inside folders, then "Group" or move them together). Each drag costs a dump and a gesture; one batch move replaces dozens.
 - Never re-pair a device that only lost its connection: pairing survives. Re-pair only on `failed to authenticate`.
 - `cmd notification post` is no substitute for the app's notifications: Android blocks heads-up pop-ups for the Shell app.

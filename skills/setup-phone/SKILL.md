@@ -23,7 +23,9 @@ Read this to the user and get a yes before step 1:
 2. Settings, System, Developer options: turn on "USB debugging".
 3. Connect the phone by USB to the computer the agent runs on. On the phone, confirm "Allow USB debugging?" and tick "Always allow from this computer".
 
-Check: `adb devices` lists the phone as `device`. `unauthorized`: the prompt on the phone was not confirmed, unplug and plug in again. Nothing listed: try another cable (charge-only cables have no data lines). Requirements on the computer: `adb` (Android platform-tools) and `python3`. Linux shows `no permissions`: the user's account needs udev rules for Android devices (Debian/Ubuntu: `sudo apt install android-sdk-platform-tools-common`, then plug in again). Xiaomi/HyperOS: also turn on "Install via USB" and "USB debugging (Security settings)" in developer options, otherwise `adb install` and taps fail.
+Check: `adb devices` lists the phone as `device`. `unauthorized`: the prompt on the phone was not confirmed, unplug and plug in again. Nothing listed: try another cable (charge-only cables have no data lines). Requirements on the computer: `adb` (Android platform-tools) and `python3`. Linux shows `no permissions`: the user's account needs udev rules for Android devices (Debian/Ubuntu: `sudo apt install android-sdk-platform-tools-common`, then plug in again).
+
+Once the phone shows as `device`: read the matching file in [control-phone/devices/](../control-phone/devices/) (by `adb shell getprop ro.product.manufacturer`), its "Setup" section lists extra switches and prompts, e.g. on Xiaomi.
 
 ## 2. Install the app
 
@@ -33,7 +35,7 @@ curl -fLo "$apk" https://github.com/falkloewert/agent-adb/releases/latest/downlo
 adb install -r "$apk"
 ```
 
-Xiaomi/HyperOS asks on the phone to confirm "Install via USB" and the prompt times out after about 10 s. `adb install` fails with `INSTALL_FAILED_USER_RESTRICTED`: ask the user to watch the phone screen and confirm the prompt, then run `adb install` again.
+`INSTALL_FAILED_USER_RESTRICTED`: an unconfirmed install prompt on the phone (Xiaomi, see its device file). Ask the user to watch the screen and run `adb install` again.
 
 The download fails: show the user the [releases page](https://github.com/falkloewert/agent-adb/releases). The release notes name the signing certificate's SHA-256.
 

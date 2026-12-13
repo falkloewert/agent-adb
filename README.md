@@ -39,6 +39,28 @@ Claude Code asks before each new kind of command. You can allow `agent-adb` perm
 
 Configuration (optional) lives in `~/.config/agent-adb/config.env`: `DEVICE` (device serial or `ip:port`, otherwise the only connected device), `LANGUAGE` (`en` or `de`, language on the phone), `PIPER` and `VOICE` (Piper binary and voice model), and five ntfy values. Details in the [control-phone skill](skills/control-phone/SKILL.md).
 
+## Add your device
+
+Phone makers change Android in ways that trip up the agent (extra switches, prompts, launcher quirks). Such knowledge lives as plain text in [skills/control-phone/devices/](skills/control-phone/devices/), one file per device family; the agent reads only the file that matches the connected phone. Yours is missing or incomplete? Copy this template to `<maker>-<os>.md` (e.g. `samsung-oneui.md`), fill in what you found, and send a pull request:
+
+```markdown
+# <Maker> (<OS name>)
+
+## Detection
+`ro.product.manufacturer` value, and the property that tells the OS version.
+
+## Setup
+Extra switches in developer options, prompts during `adb install`, anything setup-phone must know.
+
+## Quirks
+What behaves differently from stock Android over adb, and the workaround.
+
+## Shortcuts
+Built-in modes that save many steps (e.g. multi-select on the home screen).
+```
+
+Only text, no code: device files never run anything on the phone.
+
 ## Building the app yourself
 
 The release APK is built from `app/`. To build it yourself you need JDK 17, the Android SDK (compile SDK 37) and Gradle 9: `gradle assembleRelease`. Without a signing key Gradle signs with your local debug key; such an APK cannot update one installed from the releases page (uninstall first).
