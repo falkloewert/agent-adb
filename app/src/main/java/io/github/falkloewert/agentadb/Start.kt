@@ -2,6 +2,7 @@ package io.github.falkloewert.agentadb
 
 import androidx.compose.ui.res.stringResource
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -92,9 +93,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.TextUnit
-import kotlinx.coroutines.delay
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleStartEffect
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 /** Startbildschirm: Verlauf der Läufe, Berechtigungen, Ansage (gilt für jeden Agenten, RandDienst liest sie), Aussehen von Blase und Rand als eigene Seite. Stil nach sameerasw/essentials. */
@@ -129,7 +136,6 @@ private fun satz(z: String?): Int = when (z) {
     "halt" -> R.string.status_pause
     "leerlauf" -> R.string.status_idle
     "liest" -> R.string.status_reading
-    "haengt" -> R.string.status_stuck
     "fertig" -> R.string.status_done
     else -> R.string.status_working
 }
@@ -137,6 +143,11 @@ private fun satz(z: String?): Int = when (z) {
 private fun darfZeichnen(c: Context) = Settings.canDrawOverlays(c)
 private fun darfMelden(c: Context) = Build.VERSION.SDK_INT < 33 ||
     c.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+private fun oeffne(c: Context, intent: Intent) {
+    try { c.startActivity(intent) } catch (_: ActivityNotFoundException) { }
+}
+private fun meldungEinstellungen(c: Context) = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+    .putExtra(Settings.EXTRA_APP_PACKAGE, c.packageName)
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -149,6 +160,10 @@ private fun Bildschirm() {
     var zustand by remember { mutableStateOf(RandDienst.aktuell) }
     var overlay by remember { mutableStateOf(darfZeichnen(c)) }
     var melden by remember { mutableStateOf(darfMelden(c)) }
+    var meldenGefragt by rememberSaveable { mutableStateOf(false) }
+    var ruhe by remember { mutableStateOf(Ruhe.darf(c)) }
+    var ruheGeloescht by remember { mutableStateOf(Ruhe.regelGeloescht(c)) }
+    var bedienhilfe by remember { mutableStateOf(Bedienhilfe.da != null) }
     var testlauf by remember { mutableStateOf(RandDienst.testlauf) }
     var blasenTest by remember { mutableStateOf(RandDienst.blasentest) }
     var verlauf by remember { mutableStateOf<Verlauf?>(null) }
@@ -156,20 +171,32 @@ private fun Bildschirm() {
     var aussehen by rememberSaveable { mutableStateOf(false) }
     var alleLaeufe by rememberSaveable { mutableStateOf(false) }
     val rollen = rememberScrollState()  // hier oben, damit Zurück aus dem Detail an derselben Stelle landet
+    val lebenszyklus = LocalLifecycleOwner.current
 
-    // ponytail: fragt jede Sekunde ab statt auf Ereignisse zu hören, reicht für einen Bildschirm, den man kurz öffnet
-    LaunchedEffect(Unit) {
-        while (true) {
-            zustand = RandDienst.aktuell
-            testlauf = RandDienst.testlauf
-            blasenTest = RandDienst.blasentest
-            overlay = darfZeichnen(c)
-            melden = darfMelden(c)
-            Verlauf.neu(c, verlauf)?.let { verlauf = it }
-            delay(1000)
+    // Fragt nur im Vordergrund (STARTED) jede Sekunde ab; im Hintergrund ruht die Schleife komplett
+    LaunchedEffect(lebenszyklus) {
+        lebenszyklus.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                zustand = RandDienst.aktuell
+                testlauf = RandDienst.testlauf
+                blasenTest = RandDienst.blasentest
+                overlay = darfZeichnen(c)
+                melden = darfMelden(c)
+                ruhe = Ruhe.darf(c)
+                ruheGeloescht = Ruhe.regelGeloescht(c)
+                bedienhilfe = Bedienhilfe.da != null
+                if (RandDienst.aktuell == null) Ruhe.setze(c, false) // Dienst ohne onDestroy gestorben: Modus nicht stehen lassen
+                val geladen = withContext(Dispatchers.IO) { Verlauf.laden(c, verlauf) }
+                if (geladen !== verlauf) verlauf = geladen
+                delay(1000)
+            }
         }
     }
-    val meldenAnfrage = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { melden = it }
+    val meldenAnfrage = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        melden = it
+        if (!it && meldenGefragt) oeffne(c, meldungEinstellungen(c))
+        meldenGefragt = true
+    }
     val agentDran = zustand != null && !testlauf
 
     BackHandler(aussehen) { aussehen = false }
@@ -192,10 +219,39 @@ private fun Bildschirm() {
         Kopf(Symbol.schild, stringResource(R.string.permissions))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Kachel(Symbol.fenster, stringResource(R.string.perm_overlay), overlay, Modifier.weight(1f)) {
-                c.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + c.packageName)))
+                oeffne(c, Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + c.packageName)))
             }
             Kachel(Symbol.glocke, stringResource(R.string.perm_notifications), melden, Modifier.weight(1f)) {
-                if (Build.VERSION.SDK_INT >= 33) meldenAnfrage.launch(Manifest.permission.POST_NOTIFICATIONS)
+                if (melden || Build.VERSION.SDK_INT < 33 || meldenGefragt) oeffne(c, meldungEinstellungen(c))
+                else meldenAnfrage.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+        Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Kachel(
+                Symbol.mond,
+                stringResource(R.string.perm_dnd),
+                ruhe && !ruheGeloescht,
+                Modifier.weight(1f),
+                status = stringResource(when {
+                    ruhe && ruheGeloescht -> R.string.dnd_deleted
+                    ruhe -> R.string.granted
+                    else -> R.string.optional
+                }),
+                hervorheben = ruhe && ruheGeloescht,
+            ) {
+                Ruhe.regelZuruecksetzen(c)
+                ruheGeloescht = false
+                oeffne(c, Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
+            }
+            Kachel(
+                Symbol.hand,
+                stringResource(R.string.perm_accessibility),
+                bedienhilfe,
+                Modifier.weight(1f),
+                status = stringResource(if (bedienhilfe) R.string.active else R.string.optional),
+                hervorheben = false,
+            ) {
+                oeffne(c, Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             }
         }
 
@@ -247,6 +303,7 @@ private fun Bildschirm() {
             }
             Icon(Symbol.weiter, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
+        UpdateBereich()
         Klein(
             stringResource(R.string.footer),
             Modifier.padding(vertical = 24.dp, horizontal = 8.dp),
@@ -280,18 +337,20 @@ private fun AussehenSeite(zustand: String?, blasenTest: Boolean, overlay: Boolea
     LaunchedEffect(beruehrt) { if (beruehrt) { delay(5000); beruehrt = false } }
 
     // Echte Blase und Rand im gewählten Zustand; Tippen und Ziehen wirken wie bei einem Agenten
+    val testFrage = stringResource(R.string.test_question)
     fun testen(z: String) {
         val finger = z == "beruehrt"  // Berührung außerhalb der Blase, während der Agent arbeitet
         c.startForegroundService(Intent(c, RandDienst::class.java).putExtra("zustand", if (finger) "arbeitet" else z).putExtra("test", true)
             .putExtra("blasentest", true).putExtra("fid", "test").putExtra("finger", finger)
-            .putExtra("frage", if (z == "frage") c.getString(R.string.test_question) else null))
+            .putExtra("frage", if (z == "frage") testFrage else null))
         beruehrt = finger
     }
     val testbar = overlay && !agentDran
     LifecycleStartEffect(testbar) {
         if (testbar) testen("arbeitet")
         onStopOrDispose {
-            if (RandDienst.blasentest && RandDienst.aktuell != null) c.startForegroundService(Intent(c, RandDienst::class.java).putExtra("zustand", "aus"))
+            // stopService statt startForegroundService: im Hintergrund (onStop) darf Android 12+ keinen FGS mehr starten
+            if (RandDienst.blasentest && RandDienst.aktuell != null) c.stopService(Intent(c, RandDienst::class.java))
         }
     }
 
@@ -313,7 +372,7 @@ private fun AussehenSeite(zustand: String?, blasenTest: Boolean, overlay: Boolea
                     val gewaehlt = if (!blasenTest) null else if (beruehrt && zustand == "arbeitet") "beruehrt" else zustand
                     for (reihe in listOf(
                         listOf("arbeitet" to R.string.state_working, "gleich" to R.string.state_countdown, "liest" to R.string.state_reading, "beruehrt" to R.string.state_touched),
-                        listOf("frage" to R.string.state_question, "halt" to R.string.state_pause, "haengt" to R.string.state_stuck, "fertig" to R.string.state_done),
+                        listOf("frage" to R.string.state_question, "halt" to R.string.state_pause, "fertig" to R.string.state_done),
                     )) {
                         Spacer(Modifier.height(8.dp))
                         Segmente(reihe, gewaehlt, testbar) { testen(it) }
@@ -449,12 +508,12 @@ private fun Segmente(wahl: List<Pair<String, Int>>, gewaehlt: String?, enabled: 
                 },
                 // vier nebeneinander (Test-Leiste): weniger Rand, damit „Countdown“ in eine Zeile passt
                 contentPadding = if (wahl.size > 3) PaddingValues(horizontal = 2.dp) else ButtonDefaults.ContentPadding,
-            ) { Text(stringResource(name), maxLines = 1, softWrap = false, fontSize = if (wahl.size > 3) 13.sp else TextUnit.Unspecified) }
+            ) { Text(stringResource(name), maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis, fontSize = if (wahl.size > 3) 13.sp else TextUnit.Unspecified) }
         }
     }
 }
 
-/** Die Blase in den Zuständen arbeitet, Frage, Halt, hängt, liest, wie sie über anderen Apps erscheint. */
+/** Die Blase in den Zuständen arbeitet, Frage, Halt, liest, wie sie über anderen Apps erscheint. */
 @Composable
 private fun BlasenVorschau(design: String, schema: String, hell: String, zacken: Int, milchig: Boolean) {
     val unendlich = rememberInfiniteTransition()
@@ -462,7 +521,7 @@ private fun BlasenVorschau(design: String, schema: String, hell: String, zacken:
     val drehung by unendlich.animateFloat(0f, 360f, infiniteRepeatable(tween(8_000, easing = LinearEasing)))  // wie Blase.Knopf
     val istDunkel = dunkel(hell)
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-        for (z in listOf("arbeitet", "frage", "halt", "haengt", "liest")) {
+        for (z in listOf("arbeitet", "frage", "halt", "liest")) {
             BlasenBild(
                 design, Color(Aussehen.farbe(schema, z)), istDunkel, z == "liest", 40.dp, zacken = zacken,
                 lauf = { if (z == "arbeitet" && (design == "kreis" || design == "glas")) lauf else null }, milchig = milchig,
@@ -470,7 +529,6 @@ private fun BlasenVorschau(design: String, schema: String, hell: String, zacken:
             ) { tinte ->
                 when (z) {
                     "frage" -> Text("?", color = tinte, fontSize = 19.sp, fontWeight = FontWeight.Bold)
-                    "haengt" -> Text("!", color = tinte, fontSize = 19.sp, fontWeight = FontWeight.Bold)
                     "halt" -> Zeichen(tinte, abspielen = true, groesse = 14.dp)
                     "liest" -> Auge(tinte, 16.dp)
                     else -> Zeichen(tinte, abspielen = false, groesse = 14.dp)
@@ -494,7 +552,7 @@ private fun Schemen(wahl: List<String>, gewaehlt: String, wieBlase: String = gew
             ) {
                 Column(Modifier.padding(vertical = 12.dp, horizontal = 4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                        for (z in listOf("arbeitet", "frage", "halt", "haengt", "fertig"))
+                        for (z in listOf("arbeitet", "frage", "halt", "fertig"))
                             Box(Modifier.size(12.dp).clip(RoundedCornerShape(6.dp)).background(Color(Aussehen.farbe(if (k == "blase") wieBlase else k, z))))
                     }
                     Spacer(Modifier.height(8.dp))
@@ -564,19 +622,26 @@ internal fun Kopf(symbol: ImageVector, text: String) {
     }
 }
 
-/** Kachel wie bei Essentials: kräftig = hier fehlt noch etwas (antippen erteilt), blass = erledigt. */
+/** Kachel wie bei Essentials: kräftig = hier fehlt noch etwas, blass = erledigt oder optional; immer antippbar,
+ *  um auch erteilte Berechtigungen oder Benachrichtigungskanäle in den Einstellungen anpassen zu können. */
 @Composable
-private fun Kachel(symbol: ImageVector, name: String, ok: Boolean, modifier: Modifier, erteilen: () -> Unit) {
+private fun Kachel(
+    symbol: ImageVector, name: String, ok: Boolean, modifier: Modifier,
+    status: String = stringResource(if (ok) R.string.granted else R.string.grant),
+    hervorheben: Boolean = !ok,
+    erteilen: () -> Unit,
+) {
     val s = MaterialTheme.colorScheme
     Surface(
-        onClick = erteilen, enabled = !ok, modifier = modifier.heightIn(min = 72.dp), shape = RoundedCornerShape(24.dp),
-        color = if (ok) s.surfaceContainerHighest else s.primary, contentColor = if (ok) s.onSurface else s.onPrimary,
+        onClick = erteilen, modifier = modifier.heightIn(min = 72.dp), shape = RoundedCornerShape(24.dp),
+        color = if (hervorheben) s.primary else s.surfaceContainerHighest,
+        contentColor = if (hervorheben) s.onPrimary else s.onSurface,
     ) {
         Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Icon(symbol, null)
             Column {
-                Text(name, fontWeight = FontWeight.Medium)
-                Text(stringResource(if (ok) R.string.granted else R.string.grant), fontSize = 12.sp)
+                Text(name, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(status, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }
@@ -618,6 +683,7 @@ internal object Symbol {
 
     val schild = pfad("schild", "M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z")
     val fenster = pfad("fenster", "M7 3h10a4 4 0 014 4v10a4 4 0 01-4 4H7a4 4 0 01-4-4V7a4 4 0 014-4zM10 8h4a2 2 0 012 2v4a2 2 0 01-2 2h-4a2 2 0 01-2-2v-4a2 2 0 012-2z")
+    val mond = pfad("mond", "M20 14.5A8 8 0 019.5 4a8 8 0 1010.5 10.5z")
     val glocke = pfad("glocke", "M6 9a6 6 0 0112 0c0 6 2 7 2 7H4s2-1 2-7M10 20a2 2 0 004 0")
     val lautsprecher = pfad("lautsprecher", "M4 9v6h4l5 4V5L8 9zM16 9a4 4 0 010 6M19 6a8 8 0 010 12")
     val mikro = pfad("mikro", "M12 3a3 3 0 013 3v6a3 3 0 01-6 0V6a3 3 0 013-3zM5 11a7 7 0 0014 0M12 18v3")
@@ -626,6 +692,7 @@ internal object Symbol {
     val haken = pfad("haken", "M5 12l5 5 9-10")
     val minus = pfad("minus", "M5 12h14")
     val plus = pfad("plus", "M5 12h14M12 5v14")
+    val laden = pfad("laden", "M12 4v11M7 11l5 5 5-5M5 20h14")
     val uhr = pfad("uhr", "M12 3a9 9 0 1 1 0 18a9 9 0 1 1 0-18zM12 7v5l3 2")
     val liste = pfad("liste", "M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01")
     val zurueck = pfad("zurueck", "M15 5l-7 7 7 7")
@@ -634,4 +701,5 @@ internal object Symbol {
     val spielen = pfad("spielen", "M9 6l9 6-9 6z")
     val strich = pfad("strich", "M7 17L17 7")
     val frage = pfad("frage", "M9 9a3 3 0 1 1 4.2 2.7c-.7.4-1.2 1-1.2 1.8V14M12 18h.01")
+    val hand = pfad("hand", "M12 3v4M5 9h14M12 9v5M9 21l3-7 3 7")
 }

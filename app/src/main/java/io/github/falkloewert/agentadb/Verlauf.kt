@@ -1,5 +1,6 @@
 package io.github.falkloewert.agentadb
 
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -56,15 +57,17 @@ class Lauf(
 /** files/verlauf.json, schreibt agent-adb bei start und ende (Läufe und Warteschlange zu dem Zeitpunkt, nicht live). */
 class Verlauf(val stand: Long, val wartend: List<Wer>, val laeufe: List<Lauf>, val datei: Pair<Long, Long>) {
     companion object {
-        /** Neuer Stand, wenn sich die Datei gegenüber alt geändert hat, sonst null. Halb geschrieben (adb push läuft): nächstes Mal wieder. */
-        fun neu(c: Context, alt: Verlauf?): Verlauf? {
-            val f = File(c.getExternalFilesDir(null) ?: return null, "verlauf.json")
+        /** Neuer Stand, wenn sich die Datei gegenüber alt geändert hat; gibt alt zurück, wenn unverändert, null wenn gelöscht.
+         *  Halb geschrieben (adb push läuft): behält alt und liest beim nächsten Mal erneut. */
+        fun laden(c: Context, alt: Verlauf?): Verlauf? {
+            val f = File(c.getExternalFilesDir(null) ?: return alt, "verlauf.json")
+            if (!f.exists()) return null
             val k = f.lastModified() to f.length()
-            if (k == alt?.datei || !f.exists()) return null
+            if (k == alt?.datei) return alt
             return try {
                 lesen(JSONObject(f.readText()), k)
             } catch (e: Exception) {
-                null
+                alt
             }
         }
 
@@ -74,7 +77,7 @@ class Verlauf(val stand: Long, val wartend: List<Wer>, val laeufe: List<Lauf>, v
 
         private fun <T> liste(a: JSONArray?, f: (Int) -> T) = (0 until (a?.length() ?: 0)).map(f)
 
-        private fun lesen(j: JSONObject, datei: Pair<Long, Long>) = Verlauf(
+        internal fun lesen(j: JSONObject, datei: Pair<Long, Long>) = Verlauf(
             j.optLong("stand"),
             liste(j.optJSONArray("wartend")) { wer(j.getJSONArray("wartend").getJSONObject(it)) },
             liste(j.optJSONArray("laeufe")) {
@@ -98,7 +101,7 @@ private enum class Art(val dunkel: Color, val hell: Color, val wort: Int) {
     Laeuft(Color(0xFF4C8DFF), Color(0xFF0969DA), R.string.run_running),
     Fertig(Color(0xFF3DDC84), Color(0xFF1A7F37), R.string.run_done),
     Abgebrochen(Color(0xFF9E9E9E), Color(0xFF6E7781), R.string.run_cancelled),
-    OhneEnde(Color(0xFFFF6B60), Color(0xFFCF222E), R.string.run_no_end),  // rot wie „hängt“ am Rand, orange heißt dort Frage
+    OhneEnde(Color(0xFFFF6B60), Color(0xFFCF222E), R.string.run_no_end),  // rot, orange heißt am Rand Frage
 }
 
 /** aktiv: die App zeigt gerade einen Agenten. Sonst ist ein „läuft“ aus dem letzten Stand veraltet (Agent abgestürzt). */
@@ -162,7 +165,10 @@ private fun LaufZeile(nr: Int, anzahl: Int, art: Art, zweck: String, titel: Stri
 }
 
 private fun chat(c: Context, link: String) {
-    if (link.startsWith("https://")) c.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    if (!link.startsWith("https://")) return
+    try {
+        c.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    } catch (_: ActivityNotFoundException) { }
 }
 
 /** Bereich auf dem Startbildschirm: Stand, wer auf das Gerät wartet, darunter die letzten Läufe. */
@@ -178,11 +184,12 @@ internal fun VerlaufBereich(v: Verlauf?, aktiv: Boolean, alle: Boolean, alleZeig
     val zeigen = if (alle) v.laeufe else v.laeufe.take(5)
     val n = v.wartend.size + zeigen.size
     v.wartend.forEachIndexed { i, w ->
-        LaufZeile(i, n, Art.Wartet, w.zweck, w.titel, stringResource(R.string.since, uhr(c, w.seit)), w.link?.let { { chat(c, it) } })
+        val link = w.link?.takeIf { it.startsWith("https://") }
+        LaufZeile(i, n, Art.Wartet, w.zweck, w.titel, stringResource(R.string.since, uhr(c, w.seit)), link?.let { { chat(c, it) } })
     }
     zeigen.forEachIndexed { i, l ->
         val art = l.art(aktiv)
-        val zeit = spanne(c, l, art) + if (art == Art.Laeuft) "" else " · " + dauer(c, l.bis - l.von)
+        val zeit = spanne(c, l, art) + if (art == Art.Laeuft) "" else " · " + dauer(c, maxOf(0L, l.bis - l.von))
         LaufZeile(v.wartend.size + i, n, art, l.zweck, l.titel, zeit) { oeffnen(l) }
     }
     if (v.laeufe.size > 5) TextButton({ alleZeigen(!alle) }) {
@@ -207,7 +214,7 @@ internal fun LaufDetail(l: Lauf, aktiv: Boolean, stand: Long, zurueck: () -> Uni
         }
         Text(l.zweck.ifEmpty { l.titel }, Modifier.padding(start = 8.dp, top = 8.dp), style = MaterialTheme.typography.headlineSmall)
         if (l.zweck.isNotEmpty()) Text(l.titel, Modifier.padding(start = 8.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
-        val link = l.link
+        val link = l.link?.takeIf { it.startsWith("https://") }
         if (link != null) FilledTonalButton({ chat(c, link) }, Modifier.padding(start = 8.dp, top = 12.dp)) { Text(stringResource(R.string.open_chat)) }
 
         Kopf(Symbol.kreis, stringResource(R.string.result))
@@ -222,7 +229,7 @@ internal fun LaufDetail(l: Lauf, aktiv: Boolean, stand: Long, zurueck: () -> Uni
 
         Kopf(Symbol.uhr, stringResource(R.string.details))
         val zeilen = listOf(
-            stringResource(R.string.time) to spanne(c, l, art) + if (art == Art.Laeuft) "" else " (" + dauer(c, l.bis - l.von) + ")",
+            stringResource(R.string.time) to spanne(c, l, art) + if (art == Art.Laeuft) "" else " (" + dauer(c, maxOf(0L, l.bis - l.von)) + ")",
             stringResource(R.string.queued) to if (l.wartete > 0) dauer(c, l.wartete) else "–",
             stringResource(R.string.halts) to if (l.halts > 0) stringResource(R.string.halts_value, l.halts, dauer(c, l.haltzeit)) else "–",
             stringResource(R.string.questions) to if (l.fragen > 0) l.fragen.toString() else "–",

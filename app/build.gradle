@@ -11,8 +11,8 @@ android {
         applicationId "io.github.falkloewert.agentadb"
         minSdk 30
         targetSdk 36
-        versionCode 5
-        versionName "0.3.1"
+        versionCode 6
+        versionName "0.4.0"
     }
     signingConfigs {
         // Fester Debug-Schlüssel (nur in der Entwicklung vorhanden), damit `adb install -r` jede neue Testversion über die alte legt.
@@ -43,11 +43,15 @@ android {
         release {
             signingConfig System.getenv("SIGN_STORE") ? signingConfigs.veroeffentlicht : signingConfigs.debug
             minifyEnabled true
-            proguardFiles getDefaultProguardFile("proguard-android-optimize.txt")
+            shrinkResources true
+            proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
         }
     }
     buildFeatures {
         compose true
+    }
+    testOptions {
+        unitTests.returnDefaultValues = true
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
@@ -60,4 +64,7 @@ dependencies {
     implementation platform("androidx.compose:compose-bom:2026.09.00")
     implementation "androidx.compose.material3:material3:1.5.0"
     implementation "androidx.activity:activity-compose:1.12.4"
+    implementation "org.lsposed.hiddenapibypass:hiddenapibypass:6.2" // Unsichtbar.java: Overlays nicht im Screenshot
+    testImplementation "junit:junit:4.13.2"
+    testImplementation "org.json:json:20240303"
 }

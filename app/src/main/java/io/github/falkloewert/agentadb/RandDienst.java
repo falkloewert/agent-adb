@@ -28,6 +28,7 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Log;
+import android.view.Choreographer;
 import android.view.RoundedCorner;
 import android.view.View;
 import android.view.WindowInsets;
@@ -36,20 +37,37 @@ import android.widget.Toast;
 import java.io.File;
 
 /** Leuchtrand um den ganzen Bildschirm. Start: am start-foreground-service ... --es zustand liest|arbeitet|gleich|frage|halt|fertig|aus
- *  (leerlauf und haengt setzt die App selbst: 20 s bzw. 5 min nach dem letzten Lebenszeichen im Zustand arbeitet).
+ *  (leerlauf setzt die App selbst 15 s nach dem letzten Lebenszeichen im Zustand arbeitet, nach 3 min geht sie still zurück
+ *  aufs Auge (liest, Meldung „Agent im Hintergrund“): der Agent hat das Gerät vergessen oder arbeitet lange am Rechner).
+ *  Den Zustand schreibt sie nach files/zustand: die adb-Hülle zählt nur herunter, wenn er leerlauf ist, und übernimmt aus liest.
+ *  20 min ohne jeden Aufruf von agent-adb (Agent abgestürzt, Kontingent leer, `end` vergessen) beendet die App den Lauf selbst:
+ *  Blase und Rand weg, stille Meldung, files/zustand „beendet“; die Hülle schickt den Agenten dann zu `agent-adb start`.
  *  liest: Agent liest nur (dumpsys, Screenshot), der Nutzer darf das Gerät benutzen: kein Rand, nur die graue Blase.
  *  halt: der Nutzer hat das Gerät (Blase, Knopf „Ich brauch das Gerät“ oder Anruf), der Agent wartet.
  *  --es fid <id> (mit zustand): Frage-ID von agent-adb start, zeigt die Blase (Blase.java) bis fertig/aus.
- *  --ez lebt true (ohne zustand): Lebenszeichen, setzt die Uhr zurück, aus leerlauf/haengt wird wieder arbeitet.
+ *  --ez lebt true (ohne zustand): Lebenszeichen, setzt die Uhren zurück, aus leerlauf wird wieder arbeitet (liest bleibt liest).
  *  --ez finger true (ohne zustand): der Finger des Nutzers liegt noch (Wischen), die Blase zeigt das Tipp-Zeichen von vorn.
+ *  --ez will true (ohne zustand): der Agent wartet, bis der Nutzer aufhört zu tippen: die Blase blinkt dreimal, alle 30 s.
  *  --es frage <text> (mit zustand frage): Frage als Sprechblase an der Blase (Knöpfe Weiter, Brauch Gerät, Abbrechen).
- *  --ez blitz true: einmal weißes Aufblitzen über den ganzen Bildschirm (nach einem Screenshot).
+ *  --ez blitz true: einmal weißes Aufblitzen über den ganzen Bildschirm (nach einem Screenshot), dazu kurz der Kamera-Kreis
+ *  in der Mitte und unten die Pille „Bildschirm erfasst“ (ErfasstView).
+ *  --ez verstecken true|false: Blase und Rand vor einem Screenshot weg (höchstens 10 s), files/versteckt sagt, dass
+ *  der Bildschirm ohne sie gezeichnet ist. Unnötig, wo sie ohnehin in keiner Aufnahme stehen (Unsichtbar.java, files/unsichtbar).
+ *  --ez imbild true|false: sie doch mit aufnehmen (Arbeit an der Blase, Demos), bis false oder bis der Prozess endet.
+ *  --ez aufnahme true|false: der Agent nimmt ein Video auf (schickt der Wächter): Pille „Aufnahme läuft“ bis false,
+ *  dann Blitz, Kamera-Kreis und „Video aufgenommen“. Pause oder Trennen: nur „Aufnahme abgebrochen“ (der Wächter stoppt sie).
+ *  Trennt der Nutzer (Blase, Meldung, Pause abgelaufen), endet der Lauf sofort: Blase und Rand weg, files/zustand „getrennt“, Ansage
+ *  aus --es trennansage <datei> (schickt agent-adb start mit). Jeder spätere Zustand mit derselben fid gilt nicht mehr: der Agent
+ *  erfährt es erst bei seinem nächsten Befehl und holte die Blase sonst zurück.
  *  Optional --es ansage <datei> (ohne zustand: Rand bleibt, wie er ist): spielt Android/data/io.github.falkloewert.agentadb/files/<datei> ab (per adb push abgelegt),
  *  Ob und wie laut, stellt der Nutzer in der App ein (Einstellungen: stimme, Standard an; lautstaerke_handy, Standard an:
  *  Medienlautstärke des Handys bleibt, wie sie ist; aus: lautstaerke 0-100, Standard 80, nur für die Ansage). */
 public class RandDienst extends Service {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private RandView view;
+    private WindowManager viewWm;
+    private ErfasstView erfasst; // eigenes Fenster: der Rand pulsiert in der Deckkraft, die Pille soll ruhig stehen
+    private WindowManager erfasstWm;
     private Blase blase;
     private ValueAnimator puls;
     private MediaPlayer player;
@@ -57,9 +75,12 @@ public class RandDienst extends Service {
     private AudioFocusRequest fokus;
     private int alteLautstaerke = -1;
     private boolean endet; // Dienst soll enden, sobald die Ansage fertig ist
-    private static final long PAUSE = 20_000, HAENGT = 300_000;
+    private static final long PAUSE = 15_000, AUGE = 180_000, ENDE = 1_200_000;
     private String zustand;
-    private long lebtSeit; // letztes Lebenszeichen (uptime), für Hängt nach „Weiter“ zurück in den Leerlauf
+    private long lebtSeit; // letztes Lebenszeichen (uptime), für das Auge nach „Weiter“ zurück in den Leerlauf
+    private boolean vorn; // Dienst ist im Vordergrund: nicht bei jedem Lebenszeichen neu melden, das kostet das System Zeit
+    private long pulsBild; // letztes Bild des Pulsierens (uptime)
+    private String trennAnsage; // Datei „Getrennt …“, liegt seit agent-adb start bereit (--es trennansage)
     /** Zustand des laufenden Rands für die Oberfläche, null = kein Rand. */
     static volatile String aktuell;
     /** Test aus der App (--ez test true): endet nach 3 s, jeder echte Zustand löst ihn ab. Solange ein Agent den Rand hat,
@@ -70,7 +91,9 @@ public class RandDienst extends Service {
     static volatile boolean blasentest;
     private final Runnable testWeiter = () -> zeige("arbeitet"); // Test: nach Countdown, Fertig, Ablauf weiter wie ein Agent
     private final Runnable zurPause = () -> zeige("leerlauf");
-    private final Runnable zuHaengt = () -> zeige("haengt");
+    private final Runnable zumAuge = () -> { zeige("liest"); if (blase != null) Meldung.hintergrund(this, blase.fid); };
+    private final Runnable zumEnde = this::verwaistBeenden;
+    private final Runnable wiederZeigen = () -> verstecken(false); // Hülle abgebrochen: nicht für immer weg
 
     /** Protokoll für Agenten (agent-adb liest es per logcat -s AgentAdb): Tipps, Zustände, Auf-/Zuklappen, Dauer
      *  langer Schritte im Hauptthread. Zeitstempel setzt logcat. */
@@ -85,41 +108,87 @@ public class RandDienst extends Service {
         return r;
     }
 
+    private Notification vordergrundMeldung(String z) {
+        int titel;
+        if ("liest".equals(z)) titel = R.string.status_reading;
+        else if ("halt".equals(z)) titel = R.string.status_pause;
+        else if ("frage".equals(z)) titel = R.string.status_question;
+        else if ("leerlauf".equals(z)) titel = R.string.status_idle;
+        else if ("fertig".equals(z)) titel = R.string.status_done;
+        else if ("arbeitet".equals(z) || "gleich".equals(z)) titel = R.string.status_working;
+        else titel = R.string.edge_active;
+        return new Notification.Builder(this, "rand")
+                .setSmallIcon(R.drawable.ic_stat_agent)
+                .setContentTitle(getString(titel))
+                .setContentIntent(Meldung.appOeffnen(this))
+                .setOnlyAlertOnce(true)
+                .build();
+    }
+
     private int start(Intent intent) {
         // Nach startForegroundService muss startForeground sofort kommen, auch wenn wir gleich wieder enden.
         NotificationManager nm = getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel("rand", getString(R.string.channel_edge), NotificationManager.IMPORTANCE_LOW));
-        Notification n = new Notification.Builder(this, "rand")
-                .setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle(getString(R.string.edge_active)).build();
-        startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
-
         String z = intent == null ? null : intent.getStringExtra("zustand");
+        if (!vorn) {
+            if (Build.VERSION.SDK_INT >= 34) startForeground(1, vordergrundMeldung(z), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+            else startForeground(1, vordergrundMeldung(z));
+        }
+        vorn = true;
+        Unsichtbar.pruefen(this);
+
+        if (intent != null && intent.hasExtra("imbild")) bleibtImBild = intent.getBooleanExtra("imbild", false);
+        Unsichtbar.imBild(this, testlauf || bleibtImBild);
+        if (intent != null && intent.hasExtra("verstecken")) verstecken(intent.getBooleanExtra("verstecken", false));
         if (z != null && intent.getBooleanExtra("test", false) && aktuell != null && !testlauf) {
             log("test abgelehnt, ein Agent hat den Rand"); // die App fragt nur jede Sekunde ab, ob ein Agent dran ist
             return START_NOT_STICKY;
         }
+        if (z != null && !z.equals("aus") && !intent.getBooleanExtra("test", false) && getrennt(this, intent.getStringExtra("fid"))) {
+            log("zustand " + z + " kommt zu spät, der Nutzer hat getrennt");
+            if (view == null) beenden();
+            return START_NOT_STICKY;
+        }
         if (z != null) { // neuer Zustand: geplantes Ende gilt nicht mehr. Nur Ansage: Rand und Ende bleiben, wie sie sind
             handler.removeCallbacksAndMessages(null);
+            if (versteckt) handler.postDelayed(wiederZeigen, 10_000);
             endet = false;
             testlauf = intent.getBooleanExtra("test", false);
             blasentest = testlauf && intent.getBooleanExtra("blasentest", false);
+            Unsichtbar.imBild(this, testlauf || bleibtImBild); // im Test will der Nutzer Screenshots seines Designs
         }
         if (intent != null) ansage(intent.getStringExtra("ansage"));
-        if (z == null && view != null) {
-            if (intent.getBooleanExtra("lebt", false) && !testlauf && zustand.matches("arbeitet|leerlauf|haengt")) { // Test zeigt seinen Zustand fest
+        if (intent != null && intent.hasExtra("trennansage")) {
+            trennAnsage = intent.getStringExtra("trennansage");
+            getSharedPreferences("einstellungen", MODE_PRIVATE).edit().putString("trenn_ansage", trennAnsage).apply();
+        } else if (trennAnsage == null) {
+            trennAnsage = getSharedPreferences("einstellungen", MODE_PRIVATE).getString("trenn_ansage", null);
+        }
+        if (intent != null && z == null && view != null) {
+            // finger und aufnahme schickt der Wächter auf dem Handy, der lebt ohne Agent weiter
+            if (!intent.hasExtra("finger") && !intent.hasExtra("aufnahme")) lebtNoch();
+            if (intent.hasExtra("aufnahme")) aufnahme(intent.getBooleanExtra("aufnahme", false));
+            if (intent.getBooleanExtra("lebt", false) && !testlauf && zustand != null && zustand.matches("arbeitet|leerlauf")) { // Test zeigt seinen Zustand fest
                 if (!zustand.equals("arbeitet")) zeige("arbeitet");
                 wach();
             }
-            if (intent.getBooleanExtra("blitz", false)) view.blitz();
+            if (intent.getBooleanExtra("blitz", false)) blitz();
             // Die Blase sieht nur den Anfang einer Geste: die adb-Hülle meldet jede Sekunde, solange der Finger noch liegt (Wischen)
             if (intent.getBooleanExtra("finger", false) && !testlauf && blase != null) blase.beruehrt();
+            if (intent.getBooleanExtra("will", false) && !testlauf && blase != null) blase.will(); // Agent wartet aufs Loslassen
             return START_NOT_STICKY;
         }
         if (z == null || z.equals("aus") || !Settings.canDrawOverlays(this)) {
+            // Auch nach einem Neustart des Prozesses (adb install -r, vom System beendet) mitten im Lauf: dann holt der
+            // Countdown der Hülle Rand und Blase zurück, files/zustand sagte ja noch „arbeitet“
+            if (z == null) ausSchreiben(); else datei("zustand", "aus");
+            if ("aus".equals(z)) leereTrennAnsage();
             randWeg();
             beenden();
             return START_NOT_STICKY;
         }
+        // Bedienungshilfe wurde zwischendurch ein- oder ausgeschaltet: detachte Ebene (getParent() == null) sauber neu anlegen
+        if (view != null && view.getParent() == null) { view = null; viewWm = null; }
         if (view == null) {
             view = new RandView(this);
             view.setVisibility(View.GONE); // zeige() lässt ihn von der Kante her wachsen
@@ -134,8 +203,11 @@ public class RandDienst extends Service {
             p.alpha = 0.8f; // mehr blockiert ab Android 12 Berührungen darunter
             p.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
             p.setFitInsetsTypes(0); // sonst endet der Rand über der Navigationsleiste
-            ebene.getSystemService(WindowManager.class).addView(view, p);
+            Unsichtbar.fenster(view);
+            viewWm = ebene.getSystemService(WindowManager.class);
+            viewWm.addView(view, p);
         }
+        if (blase != null && !blase.ebeneAktuell()) { blase.zerstoeren(); blase = null; }
         if (blase == null) blase = new Blase(this, this::vonBlase);
         blase.fid = intent.getStringExtra("fid"); // ohne fid (kein agent-adb start) keine Blase, auch keine alte
         if (blase.fid == null) blase.weg();
@@ -151,51 +223,176 @@ public class RandDienst extends Service {
         if (blasentest && z.equals("gleich")) handler.postDelayed(testWeiter, 5000);
         if (testlauf) handler.postDelayed(() -> { randWeg(); beenden(); }, blasentest ? 600_000 : 3000);
         else if (z.equals("arbeitet") || z.equals("gleich")) wach(); // gleich: bleibt sonst ewig blinkend, wenn agent-adb abbricht
-        if (intent.getBooleanExtra("blitz", false)) view.blitz();
+        if (!z.equals("fertig")) lebtNoch();
+        if (intent.getBooleanExtra("blitz", false)) blitz();
         return START_NOT_STICKY;
+    }
+
+    /** Screenshot fertig: Blitz über den Rand, Kamera-Kreis und Pille im eigenen Fenster. */
+    private void blitz() {
+        view.blitz();
+        if (erfasst != null && erfasst.laeuft) return; // Screenshot während eines Videos: nur blitzen, die Pille bleibt
+        erfasstFenster();
+        erfasst.zeige();
+    }
+
+    /** Video des Agenten: nur, wo die Pille nicht selbst im Video landet. */
+    private void aufnahme(boolean an) {
+        boolean halt = "halt".equals(zustand);
+        if (!an) { // fertig: blitzen wie nach einem Screenshot
+            if (erfasst == null || !erfasst.laeuft) return;
+            if (halt) { erfasst.abbruch(); return; }
+            view.blitz();
+            erfasst.aufnahmeEnde();
+            return;
+        }
+        if (halt || !Unsichtbar.wirkt() || erfasst != null && erfasst.laeuft) return;
+        erfasstFenster();
+        erfasst.aufnahme();
+    }
+
+    private void erfasstFenster() {
+        if (erfasst != null && erfasst.getParent() == null) { erfasst = null; erfasstWm = null; } // Bedienungshilfe aus: System hat das Fenster entfernt
+        if (erfasst == null) {
+            erfasst = new ErfasstView(this);
+            android.content.Context ebene = Bedienhilfe.ebene(this);
+            WindowManager.LayoutParams p = new WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
+                    Bedienhilfe.typ(ebene),
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                            | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+                    PixelFormat.TRANSLUCENT);
+            p.alpha = 0.8f; // mehr blockiert ab Android 12 Berührungen darunter
+            p.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+            p.setFitInsetsTypes(0);
+            Unsichtbar.fenster(erfasst);
+            erfasstWm = ebene.getSystemService(WindowManager.class);
+            erfasstWm.addView(erfasst, p);
+        }
     }
 
     /** Der Nutzer hat in der Blase getippt. */
     private void vonBlase(String z) {
+        if (z.equals("finger")) { // Finger irgendwo auf dem Bildschirm: Pille schnell weg, sonst nichts
+            if (erfasst != null) erfasst.weg(false);
+            return;
+        }
         log("blase meldet " + z);
-        if (z.equals("aus")) { // abgebrochen: Rand bleibt bis agent-adb end, sofort sagen, dass der Agent aufhört
-            blase.weg();
+        if (z.equals("aus")) { // Nutzer hat getrennt: sofort Schluss und sofort sagen, nicht erst, wenn der Agent es merkt
             Toast.makeText(this, getString(R.string.toast_cancelled), Toast.LENGTH_LONG).show();
+            if (testlauf) { blase.weg(); return; }
+            String abschied = trennAnsage;
+            schluss("getrennt");
+            Meldung.getrennt(this);
+            ansage(abschied);
+            beenden();
             return;
         }
         if (z.equals("abgelaufen")) { // Pause zu lang, Agent gestoppt: nur still in die Leiste, kein Ton, kein Toast
-            blase.weg();
             Meldung.abgelaufen(this, (int) (Blase.PAUSE_MAX / 60_000));
-            if (blasentest) handler.postDelayed(testWeiter, 3000); // die Seite ist noch offen: Test geht weiter
+            if (testlauf) {
+                blase.weg();
+                if (blasentest) handler.postDelayed(testWeiter, 3000); // die Seite ist noch offen: Test geht weiter
+                return;
+            }
+            schluss("getrennt");
+            beenden();
             return;
         }
         handler.removeCallbacks(zurPause);
-        handler.removeCallbacks(zuHaengt);
+        handler.removeCallbacks(zumAuge);
         handler.removeCallbacks(testWeiter); // Tipp im Countdown: Halt bleibt, bis der Nutzer weitermacht
         zeige(z);
-        if (testlauf) return; // im Test keine Uhr bis Leerlauf und Hängt, der gewählte Zustand bleibt
+        if (testlauf) return; // im Test keine Uhr bis Leerlauf und Auge, der gewählte Zustand bleibt
         if (z.equals("arbeitet")) wach();
-        if (z.equals("leerlauf")) handler.postDelayed(zuHaengt, Math.max(0, HAENGT - (SystemClock.uptimeMillis() - lebtSeit)));
+        if (z.equals("leerlauf")) handler.postDelayed(zumAuge, Math.max(0, AUGE - (SystemClock.uptimeMillis() - lebtSeit)));
     }
 
-    /** Uhr bis leerlauf und haengt neu starten. */
+    /** Uhr bis leerlauf und Auge neu starten. */
     private void wach() {
         lebtSeit = SystemClock.uptimeMillis();
         handler.removeCallbacks(zurPause);
-        handler.removeCallbacks(zuHaengt);
+        handler.removeCallbacks(zumAuge);
         handler.postDelayed(zurPause, PAUSE);
-        handler.postDelayed(zuHaengt, HAENGT);
+        handler.postDelayed(zumAuge, AUGE);
+    }
+
+    /** agent-adb hat sich gemeldet (Zustand, Lebenszeichen, Ansage, Screenshot): Uhr bis zum Selbst-Ende neu starten.
+     *  Tipps des Nutzers zählen nicht, sie halten einen toten Agenten nicht am Leben. */
+    private void lebtNoch() {
+        if (testlauf) return;
+        handler.removeCallbacks(zumEnde);
+        handler.postDelayed(zumEnde, ENDE);
+    }
+
+    /** 20 min nichts von agent-adb: der Agent kommt nicht mehr (abgestürzt, Kontingent leer, `end` vergessen). Wie `end`, nur
+     *  still: Blase und Rand weg, Nicht stören aus, eine Meldung in der Leiste. Den Bildschirm-Timeout stellt der Wächter zurück. */
+    private void verwaistBeenden() {
+        log("verwaist: " + ENDE / 60_000 + " min ohne agent-adb, Lauf beendet");
+        Meldung.beendet(this, (int) (ENDE / 60_000));
+        schluss("beendet");
+        beenden();
+    }
+
+    private void leereTrennAnsage() {
+        trennAnsage = null;
+        getSharedPreferences("einstellungen", MODE_PRIVATE).edit().remove("trenn_ansage").apply();
+    }
+
+    /** Lauf vorbei, ohne dass agent-adb es sagt: Blase, Rand und Nicht stören weg. warum steht in files/zustand, bis der nächste
+     *  Lauf beginnt: „getrennt“ (Nutzer, Pause abgelaufen) oder „beendet“ (Agent weg). */
+    private void schluss(String warum) {
+        handler.removeCallbacksAndMessages(null); // keine Uhr mehr, die einen Zustand ohne Rand zeigen will
+        Ruhe.setze(this, false);
+        leereTrennAnsage();
+        datei("zustand", warum);
+        if (erfasst != null && erfasst.getVisibility() == View.VISIBLE && (erfasst.laeuft || erfasst.abbruch)) {
+            // „Aufnahme abgebrochen“ noch zeigen, auch wenn der Dienst schon endet
+            ErfasstView e = erfasst;
+            WindowManager wm = erfasstWm != null ? erfasstWm : getSystemService(WindowManager.class);
+            erfasst = null;
+            erfasstWm = null;
+            e.hoch = warum.equals("getrennt"); // darunter steht die Systemmeldung „Getrennt“
+            e.abbruch();
+            new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                if (e.getParent() != null) try { wm.removeView(e); } catch (IllegalArgumentException ignored) { }
+            }, 4000);
+        }
+        randWeg();
+    }
+
+    /** files/zustand „aus“, außer der Lauf ist schon mit Grund zu Ende (schluss). */
+    private void ausSchreiben() {
+        if (!lies(this, "zustand").matches("beendet|getrennt")) datei("zustand", "aus");
+    }
+
+    /** Hat der Nutzer den Lauf mit dieser Frage-ID getrennt? Jeder Lauf hat eine neue. */
+    static boolean getrennt(Context c, String fid) { return fid != null && lies(c, "antwort").equals(fid + ":stop"); }
+
+    private static String lies(Context c, String name) {
+        try {
+            return new String(java.nio.file.Files.readAllBytes(new File(c.getExternalFilesDir(null), name).toPath()), java.nio.charset.StandardCharsets.UTF_8).trim();
+        } catch (Exception e) { // fehlt, oder Speicher nicht bereit
+            return "";
+        }
     }
 
     private void zeige(String z) {
+        // Pause: der Wächter stoppt die Aufnahme, hier gleich sagen
+        if (z.equals("halt") && erfasst != null && erfasst.laeuft) erfasst.abbruch();
         boolean wieder = z.equals(zustand) && z.matches("halt|frage"); // agent-adb schickt halt wiederholt: nicht neu blinken
-        if (!z.equals(zustand)) log("zustand " + zustand + " -> " + z);
+        boolean geaendert = !z.equals(zustand);
+        if (geaendert) log("zustand " + zustand + " -> " + z);
         zustand = aktuell = z;
+        if (geaendert && vorn) getSystemService(NotificationManager.class).notify(1, vordergrundMeldung(z));
+        if (!testlauf) datei("zustand", z);
+        if (!testlauf) Ruhe.zustand(this, z); // Banner landen still in der Leiste, solange der Agent tippt
         long dauer = 2000;
         if (z.equals("gleich")) dauer = 300;
         if (z.equals("frage")) dauer = 800;
-        if (z.equals("haengt")) dauer = 3000;
         if (z.equals("fertig")) { // im Test geht es danach weiter, die Seite zum Einstellen ist ja noch offen
+            if (!testlauf) leereTrennAnsage();
             if (blasentest) handler.postDelayed(testWeiter, 2500);
             else handler.postDelayed(this::beenden, 2500);
         }
@@ -216,13 +413,17 @@ public class RandDienst extends Service {
         view.setVisibility(View.VISIBLE);
         if (z.matches("halt|frage")) {
             // Der Nutzer bedient das Gerät. Ein sichtbares Fenster darüber verwirft bei Apps mit filterTouchesWhenObscured
-            // (Passwort-Manager) jeden Tipp: dreimal aufblinken, dann weg, die Blase zeigt den Zustand weiter
-            puls = ValueAnimator.ofFloat(1f, 0f);
-            puls.setDuration(300);
-            puls.setRepeatMode(ValueAnimator.REVERSE);
-            puls.setRepeatCount(4); // 1→0→1→0→1→0
+            // (Passwort-Manager) jeden Tipp: Frage dreimal aufblinken, Halt einmal kurz aufleuchten (den hat der Nutzer selbst
+            // ausgelöst und will jetzt ans Gerät), dann weg, die Blase zeigt den Zustand weiter
+            if (z.equals("halt")) puls = ValueAnimator.ofFloat(view.getAlpha(), 1f, 0f).setDuration(1000);
+            else {
+                puls = ValueAnimator.ofFloat(1f, 0f);
+                puls.setDuration(300);
+                puls.setRepeatMode(ValueAnimator.REVERSE);
+                puls.setRepeatCount(4); // 1→0→1→0→1→0
+                puls.setCurrentFraction(1f - view.getAlpha()); // von der aktuellen Deckkraft aus, kein Sprung
+            }
             puls.addUpdateListener(a -> view.setAlpha((float) a.getAnimatedValue()));
-            puls.setCurrentFraction(1f - view.getAlpha()); // von der aktuellen Deckkraft aus, kein Sprung
             puls.addListener(new AnimatorListenerAdapter() {
                 @Override public void onAnimationEnd(Animator a) { // auch bei cancel: dann gilt schon der neue Zustand
                     if (view != null && zustand.matches("halt|frage")) view.setVisibility(View.GONE);
@@ -239,10 +440,46 @@ public class RandDienst extends Service {
             puls.setDuration(dauer / 2);
             puls.setRepeatMode(ValueAnimator.REVERSE);
             puls.setRepeatCount(ValueAnimator.INFINITE);
-            puls.addUpdateListener(a -> view.setAlpha((float) a.getAnimatedValue()));
+            puls.addUpdateListener(a -> { // 30 Bilder/s wie der Rand selbst: jedes Bild setzt den ganzen Bildschirm neu zusammen
+                long t = SystemClock.uptimeMillis();
+                if (t - pulsBild < 30) return;
+                pulsBild = t;
+                view.setAlpha((float) a.getAnimatedValue());
+            });
             puls.setCurrentFraction(Math.max(0f, Math.min(1f, (1f - view.getAlpha()) / 0.65f))); // ohne Sprung weiter
             puls.start();
         }
+    }
+
+    /** Screenshot der adb-Hülle: Blase und Rand fehlen im Bild. Nach zwei Bildern ist der Bildschirm ohne sie gezeichnet. */
+    private boolean versteckt;
+    private static boolean bleibtImBild; // --ez imbild
+
+    private void verstecken(boolean an) {
+        if (an && Unsichtbar.wirkt()) { datei("versteckt", "1"); return; } // stehen in keiner Aufnahme
+        versteckt = an;
+        handler.removeCallbacks(wiederZeigen);
+        if (view != null) view.versteckt(an);
+        if (blase != null) blase.versteckt(an);
+        if (an && erfasst != null) erfasst.weg(true); // nächster Screenshot innerhalb der Anzeigezeit: Pille nicht im Bild
+        if (!an) return;
+        handler.postDelayed(wiederZeigen, 10_000);
+        Choreographer ch = Choreographer.getInstance();
+        ch.postFrameCallback(t -> ch.postFrameCallback(t2 -> datei("versteckt", "1")));
+    }
+
+    /** files/<name> für agent-adb: erst .tmp, dann umbenennen, die Hülle liest nie halbe Dateien. */
+    private void datei(String name, String inhalt) {
+        File dir = getExternalFilesDir(null);
+        if (dir == null) return;
+        File tmp = new File(dir, name + ".tmp");
+        try (java.io.FileOutputStream o = new java.io.FileOutputStream(tmp)) {
+            o.write(inhalt.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        } catch (java.io.IOException e) {
+            tmp.delete();
+            return;
+        }
+        if (!tmp.renameTo(new File(dir, name))) tmp.delete();
     }
 
     /** Als Medienton: kommt bei „Nicht stören“ durch und bei Kopfhörern nur dort, Musik wird nur leiser. */
@@ -253,10 +490,17 @@ public class RandDienst extends Service {
         if (!f.exists()) return;
         stopAnsage();
         AudioManager am = getSystemService(AudioManager.class);
+        // Während eines Anrufs (der Agent darf dann weiterarbeiten) bleibt er still, das Mikrofon hörte sonst mit
+        if (am.getMode() != AudioManager.MODE_NORMAL) { log("ansage im anruf ausgelassen"); return; }
         if (!ein.getBoolean("lautstaerke_handy", true)) {
-            alteLautstaerke = am.getStreamVolume(AudioManager.STREAM_MUSIC);
-            int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-            am.setStreamVolume(AudioManager.STREAM_MUSIC, Math.round(max * Math.min(ein.getInt("lautstaerke", 80), 100) / 100f), 0);
+            try {
+                alteLautstaerke = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+                int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, Math.round(max * Math.min(ein.getInt("lautstaerke", 80), 100) / 100f), 0);
+            } catch (RuntimeException e) {
+                log("lautstaerke setzen fehlgeschlagen: " + e);
+                alteLautstaerke = -1;
+            }
         }
         AudioAttributes aa = new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build();
@@ -267,8 +511,14 @@ public class RandDienst extends Service {
             player.setAudioAttributes(aa);
             player.setDataSource(f.getPath());
             player.setOnCompletionListener(m -> { stopAnsage(); if (endet) stopSelf(); });
+            player.setOnErrorListener((m, what, extra) -> {
+                log("ansage fehler what=" + what + " extra=" + extra);
+                stopAnsage();
+                if (endet) stopSelf();
+                return true;
+            });
             long t0 = SystemClock.uptimeMillis();
-            pegel = pegel(f);
+            pegel = f.length() <= 4L * 1024 * 1024 ? pegel(f) : null;
             player.prepare();
             player.start();
             log("ansage " + f.getName() + " dauer=" + (SystemClock.uptimeMillis() - t0) + "ms");
@@ -282,33 +532,56 @@ public class RandDienst extends Service {
         if (blase == null) return;
         MediaPlayer m = player;
         // über das Feld, nicht m: nach release() wirft getCurrentPosition, ein Bild der Blase kann noch nachkommen
-        if (m != null && m.isPlaying() && pegel != null) blase.spricht(pegel, () -> player == null ? Integer.MAX_VALUE : player.getCurrentPosition());
+        if (m != null && m.isPlaying() && pegel != null) blase.spricht(pegel, () -> {
+            try { return player == null ? Integer.MAX_VALUE : player.getCurrentPosition(); }
+            catch (IllegalStateException e) { return Integer.MAX_VALUE; }
+        });
         else blase.spricht(null, null);
     }
 
     /** Lautstärke je 40 ms aus einer WAV mit 16 bit (Piper), 0..1 relativ zur lautesten Stelle. null: anderes Format. */
     static float[] pegel(File f) {
         try {
-            java.nio.ByteBuffer b = java.nio.ByteBuffer.wrap(java.nio.file.Files.readAllBytes(f.toPath())).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            return pegel(java.nio.file.Files.readAllBytes(f.toPath()));
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    static float[] pegel(byte[] daten) {
+        try {
+            if (daten == null || daten.length < 44) return null;
+            java.nio.ByteBuffer b = java.nio.ByteBuffer.wrap(daten).order(java.nio.ByteOrder.LITTLE_ENDIAN);
             if (b.getInt(0) != 0x46464952) return null; // "RIFF"
             int kanaele = 0, rate = 0, bits = 0, i = 12;
-            while (i + 8 <= b.limit()) {
+            while (i >= 12 && i + 8 <= b.limit()) {
                 int id = b.getInt(i), len = b.getInt(i + 4);
-                if (id == 0x20746d66) { kanaele = b.getShort(i + 10); rate = b.getInt(i + 12); bits = b.getShort(i + 22); } // "fmt "
-                if (id == 0x61746164 && bits == 16 && kanaele > 0) { // "data"
-                    int proFenster = rate * kanaele * 40 / 1000, n = Math.min(len, b.limit() - i - 8) / 2;
-                    float[] p = new float[Math.max(1, n / proFenster)];
+                if (len < 0) return null; // sonst Endlosschleife bei kaputtem Chunk-Header
+                if (id == 0x20746d66 && len >= 16 && i + 8L + len <= b.limit()) { // "fmt "
+                    kanaele = b.getShort(i + 10); rate = b.getInt(i + 12); bits = b.getShort(i + 22);
+                }
+                if (id == 0x61746164 && bits == 16 && kanaele > 0 && rate >= 25) { // "data"
+                    long rohFenster = (long) rate * kanaele * 40 / 1000;
+                    int proFenster = (int) Math.min(Integer.MAX_VALUE, Math.max(1L, rohFenster));
+                    int verfuegbar = Math.min(len, b.limit() - i - 8) / 2;
+                    if (verfuegbar <= 0) return null;
+                    int anzahl = Math.max(1, (verfuegbar + proFenster - 1) / proFenster);
+                    float[] p = new float[anzahl];
                     float max = 1;
                     for (int k = 0; k < p.length; k++) {
+                        int start = k * proFenster;
+                        int ende = Math.min(verfuegbar, start + proFenster);
                         double summe = 0;
-                        for (int j = 0; j < proFenster; j++) { double v = b.getShort(i + 8 + 2 * (k * proFenster + j)); summe += v * v; }
-                        p[k] = (float) Math.sqrt(summe / proFenster);
+                        for (int j = start; j < ende; j++) { double v = b.getShort(i + 8 + 2 * j); summe += v * v; }
+                        p[k] = (float) Math.sqrt(summe / Math.max(1, ende - start));
                         max = Math.max(max, p[k]);
                     }
                     for (int k = 0; k < p.length; k++) p[k] /= max;
                     return p;
                 }
-                i += 8 + len + (len & 1);
+                long weiter = i + 8L + len + (len & 1);
+                if (weiter > b.limit() || weiter <= i) break;
+                i = (int) weiter;
             }
         } catch (Exception e) {
             // Puls fehlt, Ansage läuft trotzdem
@@ -325,7 +598,10 @@ public class RandDienst extends Service {
         AudioManager am = getSystemService(AudioManager.class);
         if (fokus != null) am.abandonAudioFocusRequest(fokus);
         fokus = null;
-        if (alteLautstaerke >= 0) am.setStreamVolume(AudioManager.STREAM_MUSIC, alteLautstaerke, 0);
+        if (alteLautstaerke >= 0) {
+            try { am.setStreamVolume(AudioManager.STREAM_MUSIC, alteLautstaerke, 0); }
+            catch (RuntimeException ignored) { }
+        }
         alteLautstaerke = -1;
     }
 
@@ -338,11 +614,15 @@ public class RandDienst extends Service {
     private void randWeg() {
         aktuell = null;
         if (puls != null) puls.cancel();
-        if (blase != null) blase.weg();
+        if (blase != null) { blase.zerstoeren(); blase = null; }
         if (view != null) {
             RandView v = view;
-            WindowManager wm = getSystemService(WindowManager.class);
-            Runnable weg = () -> { if (v.isAttachedToWindow()) wm.removeView(v); };
+            WindowManager wm = viewWm != null ? viewWm : getSystemService(WindowManager.class);
+            Runnable weg = () -> {
+                if (v.getParent() != null) {
+                    try { wm.removeView(v); } catch (IllegalArgumentException ignored) { }
+                }
+            };
             if (v.getVisibility() != View.VISIBLE) weg.run();
             else { // schrumpft zur Kante, auch wenn der Dienst schon endet
                 v.verschwindet(weg);
@@ -350,12 +630,31 @@ public class RandDienst extends Service {
             }
         }
         view = null;
+        viewWm = null;
+        if (erfasst != null) {
+            ErfasstView e = erfasst;
+            WindowManager wm = erfasstWm != null ? erfasstWm : getSystemService(WindowManager.class);
+            if (e.getParent() != null) {
+                try { wm.removeView(e); } catch (IllegalArgumentException ignored) { }
+            }
+        }
+        erfasst = null;
+        erfasstWm = null;
+    }
+
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (blase != null) blase.gedreht();
     }
 
     @Override
     public void onDestroy() {
         aktuell = null;
+        ausSchreiben();
+        Ruhe.setze(this, false);
         testlauf = blasentest = false;
+        Unsichtbar.imBild(this, bleibtImBild);
         handler.removeCallbacksAndMessages(null);
         stopAnsage();
         randWeg();
@@ -488,10 +787,15 @@ public class RandDienst extends Service {
         private static final long FARBWECHSEL = 400, WELLE = 700, SCHRUMPFEN = 220;
         private final float dp = getResources().getDisplayMetrics().density;
         /** Stil, Dicke und Wellen stellt der Nutzer in der App ein (Einstellungen: stil wabern|spikes|strich, je Stil dicke_<stil> in dp und wellen_<stil> 0-100; dicke/wellen von früher gelten als Standard; Farbe aus schema_rand, sonst dem Farbschema der Blase), Änderung gilt sofort, auch mitten im Lauf. */
+        private int dickeDp;
+        private int wellenProzent;
+        private boolean bildGeplant;
+        private final Runnable naechstesBild = () -> { bildGeplant = false; invalidate(); };
+        private final RectF strichRect = new RectF();
         private final SharedPreferences ein;
         private final SharedPreferences.OnSharedPreferenceChangeListener neu = (e, k) -> { // Feld: Android hält den Hörer nur schwach
             if ("stil".equals(k)) stilWechsel();
-            else zustand(zustand);
+            else { werteLaden(); zustand(zustand); }
         };
 
         RandView(Context c) {
@@ -499,6 +803,7 @@ public class RandDienst extends Service {
             paint.setStyle(Paint.Style.STROKE);
             ein = c.getSharedPreferences("einstellungen", Context.MODE_PRIVATE);
             stil = ein.getString("stil", "wabern");
+            werteLaden();
             if (Build.VERSION.SDK_INT >= 33) try {
                 shader = new RuntimeShader(SHADER);
                 flaeche.setShader(shader);
@@ -507,20 +812,34 @@ public class RandDienst extends Service {
             }
         }
 
+        private void werteLaden() {
+            dickeDp = ein.getInt("dicke_" + stil, ein.getInt("dicke", DICKE));
+            wellenProzent = ein.getInt("wellen_" + stil, ein.getInt("wellen", WELLEN));
+        }
+
         @Override protected void onAttachedToWindow() { super.onAttachedToWindow(); ein.registerOnSharedPreferenceChangeListener(neu); }
-        @Override protected void onDetachedFromWindow() { ein.unregisterOnSharedPreferenceChangeListener(neu); super.onDetachedFromWindow(); }
+        @Override protected void onDetachedFromWindow() {
+            removeCallbacks(naechstesBild);
+            bildGeplant = false;
+            ein.unregisterOnSharedPreferenceChangeListener(neu);
+            super.onDetachedFromWindow();
+        }
 
         @Override
         public WindowInsets onApplyWindowInsets(WindowInsets i) {
-            RoundedCorner rc = Build.VERSION.SDK_INT >= 31 ? i.getRoundedCorner(RoundedCorner.POSITION_TOP_LEFT) : null;
-            ecke = rc == null ? 0 : rc.getRadius();
+            if (Build.VERSION.SDK_INT >= 31) {
+                RoundedCorner rc = i.getRoundedCorner(RoundedCorner.POSITION_TOP_LEFT);
+                ecke = rc == null ? 0 : rc.getRadius();
+            } else {
+                ecke = 0;
+            }
             return super.onApplyWindowInsets(i);
         }
 
         private void stilWechsel() {
             String s = ein.getString("stil", "wabern");
             if (s.equals(stil) || stilWartet) return;
-            if (getVisibility() != VISIBLE || verschwindet()) { stil = s; invalidate(); return; }
+            if (getVisibility() != VISIBLE || verschwindet()) { stil = s; werteLaden(); invalidate(); return; }
             animiere(0, () -> { if (nach == 0 && danach == null) animiere(1, null, WACHSEN); }, SCHRUMPFEN);
             stilWartet = true;
         }
@@ -564,7 +883,7 @@ public class RandDienst extends Service {
         boolean verschwindet() { return nach == 0 && !stilWartet; } // Schrumpfen beim Stilwechsel zählt nicht
 
         private void animiere(float ziel, Runnable fertig, long ms) {
-            if (stilWartet) { stilWartet = false; stil = ein.getString("stil", "wabern"); }
+            if (stilWartet) { stilWartet = false; stil = ein.getString("stil", "wabern"); werteLaden(); }
             von = anteil; nach = ziel; seit = SystemClock.uptimeMillis(); danach = fertig; dauer = ms; invalidate();
         }
 
@@ -583,6 +902,10 @@ public class RandDienst extends Service {
             return anteil;
         }
 
+        private boolean versteckt;
+
+        void versteckt(boolean an) { versteckt = an; invalidate(); }
+
         void blitz() {
             ValueAnimator a = ValueAnimator.ofFloat(0.6f, 0f);
             a.setDuration(350);
@@ -592,6 +915,7 @@ public class RandDienst extends Service {
 
         @Override
         protected void onDraw(Canvas c) {
+            if (versteckt) return;
             float wachsen = wachsen();
             boolean gpu = shader != null && !"strich".equals(stil) && c.isHardwareAccelerated(); // ohne GPU wirft der Shader (am Tablet gesehen): dann Strich
             float t = farbeSeit == 0 ? 1 : Math.min(1, farbeT());
@@ -599,7 +923,7 @@ public class RandDienst extends Service {
             int alt = farbeAlt;
             int f = farbeJetzt(welle);
             zeichne(c, gpu, f, welle ? alt : f, welle ? t : 1, wachsen);
-            if (gpu) postInvalidateDelayed(33); // 30 Bilder/s schonen den Akku; ausgeblendet (GONE) ruft Android onDraw nicht, die Schleife ruht
+            if (gpu && !bildGeplant) { bildGeplant = true; postDelayed(naechstesBild, 33); } // 30 Bilder/s, ohne doppelte Timer zu stapeln
             if (blitz > 0) {
                 weiss.setColor(((int) (blitz * 255) << 24) | 0xFFFFFF);
                 c.drawRect(0, 0, getWidth(), getHeight(), weiss);
@@ -608,15 +932,15 @@ public class RandDienst extends Service {
 
         /** Ein Rand in Farbe f; welle < 1: neue Farbe f läuft von der Kante bis zur Front, dahinter noch alt. */
         private void zeichne(Canvas c, boolean gpu, int f, int alt, float welle, float wachsen) {
-            float d = ein.getInt("dicke_" + stil, ein.getInt("dicke", DICKE)) * dp * wachsen, r = ecke > 0 ? ecke : ECKEN * dp;
-            if (gpu) {
+            float d = dickeDp * dp * wachsen, r = ecke > 0 ? ecke : ECKEN * dp;
+            if (gpu && Build.VERSION.SDK_INT >= 33) {
                 shader.setFloatUniform("uSize", getWidth(), getHeight());
                 shader.setFloatUniform("uRadius", r);
                 shader.setFloatUniform("uWidth", Math.max(d * 2.5f, 0.5f)); // 0 teilt im Shader durch null
                 // ponytail: Zeit springt einmal pro Stunde zurück (ein Ruck), hält die Zahlen klein genug für float im Shader
                 shader.setFloatUniform("uTime", (SystemClock.uptimeMillis() % 3_600_000) / 1000f);
                 shader.setFloatUniform("uSpeed", TEMPO);
-                float wellen = ein.getInt("wellen_" + stil, ein.getInt("wellen", WELLEN)) / 100f;
+                float wellen = wellenProzent / 100f;
                 shader.setFloatUniform("uWave", wellen);
                 shader.setFloatUniform("uIntensity", STAERKE);
                 boolean spikes = "spikes".equals(stil);
@@ -632,21 +956,222 @@ public class RandDienst extends Service {
                 shader.setFloatUniform("uSpikeLen", spikeLen);
                 shader.setFloatUniform("uDp", dp);
                 shader.setFloatUniform("uSpikeMin", 25 * dp * wachsen);
-                int dicke = ein.getInt("dicke_" + stil, ein.getInt("dicke", DICKE));
-                shader.setFloatUniform("uMix", (dicke - 2) / 38f * wellen); // 1 = Sog von früher (Dicke und Spikes voll)
+                shader.setFloatUniform("uMix", (dickeDp - 2) / 38f * wellen); // 1 = Sog von früher (Dicke und Spikes voll)
                 c.drawRect(0, 0, getWidth(), getHeight(), flaeche);
             } else {
                 float inset = (d / 2 + 2 * dp) * wachsen;
-                RectF rect = new RectF(inset, inset, getWidth() - inset, getHeight() - inset);
+                strichRect.set(inset, inset, getWidth() - inset, getHeight() - inset);
                 // Schein: zwei breitere, durchsichtige Striche unter dem scharfen Strich, gleich breit bei jeder Dicke
                 float[] breite = {d + 16 * dp * wachsen, d + 7 * dp * wachsen, d};
                 int[] alpha = {45, 90, 255};
                 for (int i = 0; i < 3; i++) {
                     paint.setStrokeWidth(breite[i]);
                     paint.setColor((f & 0x00FFFFFF) | (alpha[i] << 24));
-                    c.drawRoundRect(rect, r, r, paint);
+                    c.drawRoundRect(strichRect, r, r, paint);
                 }
             }
         }
+    }
+
+    /** Nach einem Screenshot: Kamera-Kreis in der Mitte leuchtet mit dem Blitz kurz auf, unten steht die Pille „Bildschirm
+     *  erfasst“ mit Häkchen 3 s. Material nach dem Design der Blase: Glas halb durchsichtig mit heller Kante,
+     *  Keks und Kreis als volle Fläche; hell oder dunkel wie die Blase. Ein Finger des Nutzers blendet sie schnell aus. */
+    static class ErfasstView extends View {
+        private static final long KREIS_EIN = 120, KREIS_AUS = 900, PILLE_EIN = 220, STEHT = 3000, PILLE_AUS = 300, WEG = 150;
+        private final float dp = getResources().getDisplayMetrics().density;
+        private final SharedPreferences ein;
+        private final Paint fuell = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint strich = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final android.text.TextPaint schrift = new android.text.TextPaint(Paint.ANTI_ALIAS_FLAG);
+        private final android.graphics.Path pfad = new android.graphics.Path();
+        private long seit, wegSeit; // uptime von zeige() und weg(false), 0 = nicht
+        private float wegVon = 1; // Deckkraft der Pille, als der Finger kam
+        private int unten; // Navigationsleiste in px
+        boolean laeuft; // Video läuft: nur die Pille, sie bleibt
+        private boolean film; // Zeichen und Text fürs Video statt für den Screenshot, auch noch beim Ausblenden
+        private boolean abbruch; // Video durch Pause oder Trennen beendet: rotes Kreuz, kein Kreis
+        private boolean hoch; // Pille über der Systemmeldung beim Trennen
+
+        ErfasstView(Context c) {
+            super(c);
+            ein = c.getSharedPreferences("einstellungen", Context.MODE_PRIVATE);
+            strich.setStyle(Paint.Style.STROKE);
+            strich.setStrokeCap(Paint.Cap.ROUND);
+            strich.setStrokeJoin(Paint.Join.ROUND);
+            schrift.setTextSize(16 * getResources().getDisplayMetrics().scaledDensity);
+            schrift.setTypeface(android.graphics.Typeface.create(android.graphics.Typeface.DEFAULT, 500, false));
+            setVisibility(GONE);
+        }
+
+        @Override
+        public WindowInsets onApplyWindowInsets(WindowInsets i) {
+            unten = i.getInsets(WindowInsets.Type.systemBars()).bottom;
+            return super.onApplyWindowInsets(i);
+        }
+
+        void aufnahme() {
+            zeige();
+            laeuft = film = true;
+        }
+
+        void aufnahmeEnde() {
+            zeige(); // Kreis und Pille wie nach einem Screenshot, Zeichen und Text fürs Video
+            laeuft = false;
+            film = true;
+        }
+
+        /** Pause oder Trennen: nur die Pille, ohne Blitz und Kreis. */
+        void abbruch() {
+            laeuft = false;
+            film = abbruch = true;
+            seit = SystemClock.uptimeMillis() - PILLE_EIN; // steht schon ganz da
+            wegSeit = 0;
+            invalidate();
+        }
+
+        void zeige() {
+            film = abbruch = false;
+            seit = SystemClock.uptimeMillis();
+            wegSeit = 0;
+            setVisibility(VISIBLE);
+            invalidate();
+        }
+
+        /** sofort: vor dem nächsten Screenshot, ohne Ausblenden. Sonst schnell ausblenden (Finger des Nutzers). */
+        void weg(boolean sofort) {
+            if (getVisibility() != VISIBLE || laeuft) return;
+            if (sofort) { seit = 0; setVisibility(GONE); return; }
+            if (wegSeit != 0) return;
+            wegVon = pille(SystemClock.uptimeMillis() - seit);
+            wegSeit = SystemClock.uptimeMillis();
+            invalidate();
+        }
+
+        /** Deckkraft der Pille t ms nach zeige(). */
+        private static float pille(long t) {
+            if (t < PILLE_EIN) return aus(t / (float) PILLE_EIN);
+            if (t < STEHT) return 1;
+            return Math.max(0, 1 - (t - STEHT) / (float) PILLE_AUS);
+        }
+
+        private static float aus(float t) { return 1 - (1 - t) * (1 - t) * (1 - t); } // schneller Start, weiches Auslaufen
+
+        @Override
+        protected void onDraw(Canvas c) {
+            if (seit == 0) return;
+            long jetzt = SystemClock.uptimeMillis(), t = jetzt - seit;
+            float a = laeuft ? (t < PILLE_EIN ? aus(t / (float) PILLE_EIN) : 1) : pille(t), k = t < KREIS_EIN ? aus(t / (float) KREIS_EIN) : Math.max(0, 1 - (t - KREIS_EIN) / (float) (KREIS_AUS - KREIS_EIN));
+            if (laeuft || abbruch) k = 0; // Kreis erst am Ende, beim Abbruch keiner
+            if (wegSeit != 0) {
+                float w = Math.max(0, 1 - (jetzt - wegSeit) / (float) WEG);
+                a = Math.min(a, wegVon * w);
+                k = Math.min(k, w);
+            }
+            if (a <= 0 && (t > KREIS_AUS || wegSeit != 0 && k <= 0)) { seit = 0; setVisibility(GONE); return; }
+            String hell = Aussehen.INSTANCE.hell(ein);
+            boolean dunkel = hell.equals("dunkel") || !hell.equals("hell")
+                    && (getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK) == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+            boolean glas = Aussehen.INSTANCE.design(ein).equals("glas");
+            if (k > 0) kreis(c, k, t < KREIS_EIN ? 0.85f + 0.15f * k : 1);
+            if (a > 0) pille(c, a, dunkel, glas);
+            if (laeuft && t > PILLE_EIN) postInvalidateDelayed(50); // nur noch der Punkt pulsiert
+            else postInvalidateOnAnimation();
+        }
+
+        /** Kamera-Kreis in der Mitte, wächst beim Erscheinen leicht. */
+        private void kreis(Canvas c, float k, float skala) {
+            float cx = getWidth() / 2f, cy = getHeight() / 2f, r = 64 * dp * skala;
+            fuell.setShader(new android.graphics.RadialGradient(cx, cy, r * 1.6f, new int[]{argb(0.6f * k, 0xFFFFFF), 0},
+                    null, android.graphics.Shader.TileMode.CLAMP));
+            c.drawCircle(cx, cy, r * 1.6f, fuell); // Schein
+            fuell.setShader(null);
+            fuell.setColor(argb(0.18f * k, 0)); // dunkle Unterlage: auch auf hellem Hintergrund sichtbar
+            c.drawCircle(cx, cy, r, fuell);
+            fuell.setColor(argb(0.42f * k, 0xFFFFFF));
+            c.drawCircle(cx, cy, r, fuell);
+            strich.setStrokeWidth(2 * dp);
+            strich.setColor(argb(0.9f * k, 0xFFFFFF));
+            c.drawCircle(cx, cy, r, strich);
+            fuell.setColor(argb(k, 0xFFFFFF));
+            kamera(c, cx, cy, r * 0.9f);
+        }
+
+        /** Kamera als Fläche mit ausgesparter Linse, s = Breite. */
+        private void kamera(Canvas c, float cx, float cy, float s) {
+            if (film) { filmkamera(c, cx, cy, s); return; }
+            float h = s * 0.7f, oben = cy - h / 2 + s * 0.08f;
+            pfad.reset();
+            pfad.setFillType(android.graphics.Path.FillType.EVEN_ODD);
+            pfad.addRoundRect(cx - s / 2, oben, cx + s / 2, cy + h / 2, s * 0.14f, s * 0.14f, android.graphics.Path.Direction.CW);
+            pfad.addRoundRect(cx - s * 0.2f, oben - s * 0.12f, cx + s * 0.2f, oben + s * 0.05f, s * 0.05f, s * 0.05f, android.graphics.Path.Direction.CW);
+            pfad.addCircle(cx, oben + (cy + h / 2 - oben) / 2, s * 0.2f, android.graphics.Path.Direction.CW);
+            c.drawPath(pfad, fuell);
+        }
+
+        /** Videokamera als Fläche: Gehäuse und Objektiv-Trapez rechts, s = Breite. */
+        private void filmkamera(Canvas c, float cx, float cy, float s) {
+            pfad.reset();
+            pfad.setFillType(android.graphics.Path.FillType.WINDING);
+            pfad.addRoundRect(cx - s / 2, cy - s * 0.28f, cx + s * 0.18f, cy + s * 0.28f, s * 0.1f, s * 0.1f, android.graphics.Path.Direction.CW);
+            pfad.moveTo(cx + s * 0.22f, cy - s * 0.08f);
+            pfad.lineTo(cx + s / 2, cy - s * 0.26f);
+            pfad.lineTo(cx + s / 2, cy + s * 0.26f);
+            pfad.lineTo(cx + s * 0.22f, cy + s * 0.08f);
+            pfad.close();
+            c.drawPath(pfad, fuell);
+        }
+
+        /** Pille unten über der Navigationsleiste: Kamera, Text, Häkchen in der Farbe für fertig. */
+        private void pille(Canvas c, float a, boolean dunkel, boolean glas) {
+            String text = getContext().getString(laeuft ? R.string.screen_recording : abbruch ? R.string.screen_record_aborted
+                    : film ? R.string.screen_recorded : R.string.screen_captured);
+            float h = 52 * dp, rand = 16 * dp, icon = 22 * dp, luecke = 12 * dp, haken = 24 * dp;
+            float b = Math.min(getWidth() - 32 * dp, rand + icon + luecke + schrift.measureText(text) + luecke * 2 + haken + rand);
+            float y = getHeight() - unten - (hoch ? 104 : 24) * dp - h + (1 - a) * 12 * dp; // gleitet beim Erscheinen leicht hoch
+            float x = (getWidth() - b) / 2;
+            int grund = dunkel ? 0x1E1F25 : 0xF4F5F7, tinte = dunkel ? 0xFFFFFF : 0x1E1F25;
+            fuell.setShadowLayer(12 * dp, 0, 3 * dp, argb(0.25f * a, 0));
+            fuell.setColor(argb((glas ? 0.85f : 0.96f) * a, grund)); // Fenster steht auf 0.8, Glas sonst zu dünn über unruhigem Hintergrund
+            c.drawRoundRect(x, y, x + b, y + h, h / 2, h / 2, fuell);
+            fuell.clearShadowLayer();
+            strich.setStrokeWidth(dp);
+            if (glas) { // helle Kante oben, wie das Glas der Blase
+                strich.setShader(new android.graphics.LinearGradient(0, y, 0, y + h, argb(0.55f * a, 0xFFFFFF), argb(0.08f * a, 0xFFFFFF),
+                        android.graphics.Shader.TileMode.CLAMP));
+            } else strich.setColor(argb(0.08f * a, tinte));
+            c.drawRoundRect(x + dp / 2, y + dp / 2, x + b - dp / 2, y + h - dp / 2, h / 2, h / 2, strich);
+            strich.setShader(null);
+            float m = y + h / 2;
+            fuell.setColor(argb(0.75f * a, tinte));
+            kamera(c, x + rand + icon / 2, m, icon);
+            schrift.setColor(argb(a, tinte));
+            String sichtbar = android.text.TextUtils.ellipsize(text, schrift, b - rand * 2 - icon - haken - luecke * 3, android.text.TextUtils.TruncateAt.END).toString();
+            c.drawText(sichtbar, x + rand + icon + luecke, m - (schrift.descent() + schrift.ascent()) / 2, schrift);
+            float hx = x + b - rand - haken / 2;
+            if (laeuft) { // roter Aufnahmepunkt, pulsiert
+                float puls = 0.5f + 0.5f * (float) Math.cos((SystemClock.uptimeMillis() % 1600) / 1600.0 * 2 * Math.PI);
+                fuell.setColor(argb(a * (0.35f + 0.65f * puls), 0xE5484D));
+                c.drawCircle(hx, m, haken * 0.32f, fuell);
+                return;
+            }
+            fuell.setColor(argb(a, abbruch ? 0xE5484D : Aussehen.farbe(ein, "fertig") & 0xFFFFFF));
+            c.drawCircle(hx, m, haken / 2, fuell);
+            strich.setStrokeWidth(2.2f * dp);
+            strich.setColor(argb(a, 0xFFFFFF));
+            if (abbruch) {
+                float k = haken * 0.17f;
+                c.drawLine(hx - k, m - k, hx + k, m + k, strich);
+                c.drawLine(hx - k, m + k, hx + k, m - k, strich);
+                return;
+            }
+            pfad.reset();
+            pfad.setFillType(android.graphics.Path.FillType.WINDING);
+            pfad.moveTo(hx - haken * 0.22f, m + haken * 0.01f);
+            pfad.lineTo(hx - haken * 0.05f, m + haken * 0.17f);
+            pfad.lineTo(hx + haken * 0.24f, m - haken * 0.15f);
+            c.drawPath(pfad, strich);
+        }
+
+        private static int argb(float a, int rgb) { return (Math.round(Math.max(0, Math.min(1, a)) * 255) << 24) | (rgb & 0xFFFFFF); }
     }
 }

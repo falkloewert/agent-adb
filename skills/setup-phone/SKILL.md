@@ -15,7 +15,7 @@ Read this to the user and get a yes before step 1:
 - Wireless adb listens on the network. Do not use it on public Wi-Fi; prefer a private network or a VPN like [Tailscale](https://tailscale.com) between computer and phone.
 - To cut access later: Settings, Developer options, "Revoke USB debugging authorizations", then turn developer options off.
 - Some banking and payment apps refuse to run while developer options are on.
-- The app itself has no internet permission. It only draws the edge and bubble, plays announcements and shows notifications.
+- The app itself goes online only when the owner taps "Check" under Update (it asks GitHub for a new release). It only draws the edge and bubble, plays announcements and shows notifications.
 
 ## 1. The user enables USB debugging
 
@@ -44,9 +44,10 @@ The download fails: show the user the [releases page](https://github.com/falkloe
 ```
 adb shell appops set io.github.falkloewert.agentadb SYSTEM_ALERT_WINDOW allow
 adb shell pm grant io.github.falkloewert.agentadb android.permission.POST_NOTIFICATIONS
+adb shell cmd notification allow_dnd io.github.falkloewert.agentadb   # optional: silences notification banners while the agent taps
 ```
 
-Both lines only allow what the app needs: drawing over other apps (edge and bubble) and notifications (questions, "done"). The second line is for Android 13 and newer; on Android 11 and 12 notifications are allowed by default and `pm grant` fails, skip it there (`adb shell getprop ro.build.version.sdk` below 33). Without notifications only the notification is missing, the bubble still works.
+The first two lines only allow what the app needs: drawing over other apps (edge and bubble) and notifications (questions, "done"). The third lets the app turn on its own Do Not Disturb mode "Agent working" while the agent taps (calls still ring); skip it if the owner does not want that. The second line is for Android 13 and newer; on Android 11 and 12 notifications are allowed by default and `pm grant` fails, skip it there (`adb shell getprop ro.build.version.sdk` below 33). Without notifications only the notification is missing, the bubble still works.
 
 Optional, ask the user first: `agent-adb ui on` turns on the app's accessibility service, which makes reading and tapping screen elements (`agent-adb ui`) several times faster than uiautomator. It is added to the list of enabled accessibility services (others stay on) and shows up under Settings, Accessibility, where the user can turn it off; `agent-adb ui off` does the same.
 
@@ -55,12 +56,14 @@ Optional, ask the user first: `agent-adb ui on` turns on the app's accessibility
 The user unlocks the phone first: overlays are invisible on the lock screen.
 
 ```
-adb shell am start-foreground-service -n io.github.falkloewert.agentadb/.RandDienst --es zustand arbeitet
+adb shell am start-foreground-service -n io.github.falkloewert.agentadb/.RandDienst --es zustand arbeitet --ez imbild true
 shot=$(mktemp -d)/edge.png; adb exec-out screencap -p > "$shot"
-adb shell am start-foreground-service -n io.github.falkloewert.agentadb/.RandDienst --es zustand aus
+adb shell am start-foreground-service -n io.github.falkloewert.agentadb/.RandDienst --es zustand aus --ez imbild false
 ```
 
-Look at the screenshot: a blue edge must be visible. Ask the user whether they see it too. Alternatively the user opens the app "Agent ADB" and taps one of the buttons under "Test edge".
+`--ez imbild true` puts edge and bubble into the screenshot; the app normally keeps them out of screenshots and videos.
+
+Look at the screenshot: a blue edge must be visible. Ask the user whether they see it too. Alternatively the user opens the app "Agent ADB" and goes to "Look → Bubble and edge", where the live test runs automatically.
 
 ## 5. Language
 

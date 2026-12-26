@@ -48,6 +48,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.offset
 import androidx.core.graphics.ColorUtils
 import kotlin.math.PI
+import kotlin.math.acos
+import kotlin.math.asin
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -55,17 +57,17 @@ import kotlin.math.sin
  *  Schemas des Designs, jedes Design merkt sich seins), blase_hell system|hell|dunkel, blase_groesse s|m|l, zacken_keks, glas_modus milchig|klar.
  *  schema_rand blase|klassisch|pastell|kraeftig färbt den Rand, „blase“ (Standard) übernimmt das Schema der Blase.
  *  farbe() ist die eine Quelle für Rand, Blase und App. Der Ton ändert sich je Schema,
- *  die Bedeutung nie (blau arbeitet, orange Frage, violett Halt, rot hängt, grün fertig, „liest“ immer grau). */
+ *  die Bedeutung nie (blau arbeitet, orange Frage, violett Halt, rot nicht abgemeldet (Verlauf), grün fertig, „liest“ immer grau). */
 object Aussehen {
     const val GRAU = 0xFF9E9E9E.toInt()
     const val ZACKEN = 9
-    private val ZUSTAENDE = listOf("arbeitet", "frage", "halt", "haengt", "fertig", "leerlauf")
+    private val ZUSTAENDE = listOf("arbeitet", "frage", "halt", "fertig", "leerlauf")
     private fun farben(vararg f: Long) = f.map { it.toInt() }
     /** Je Schema die Farben in der Reihenfolge von ZUSTAENDE (Werte aus dem Mock-up v2). */
     val SCHEMEN = mapOf(
-        "klassisch" to farben(0xFF4C8DFF, 0xFFFF9800, 0xFFB388FF, 0xFFFF3B30, 0xFF3DDC84, 0xFFFFFFFF),
-        "pastell" to farben(0xFF8AB4F8, 0xFFFDD663, 0xFFC58AF9, 0xFFF28B82, 0xFF81C995, 0xFFE8EAED),
-        "kraeftig" to farben(0xFF2962FF, 0xFFFF6D00, 0xFFAA00FF, 0xFFD50000, 0xFF00C853, 0xFFECEFF1),
+        "klassisch" to farben(0xFF4C8DFF, 0xFFFF9800, 0xFFB388FF, 0xFF3DDC84, 0xFFFFFFFF),
+        "pastell" to farben(0xFF8AB4F8, 0xFFFDD663, 0xFFC58AF9, 0xFF81C995, 0xFFE8EAED),
+        "kraeftig" to farben(0xFF2962FF, 0xFFFF6D00, 0xFFAA00FF, 0xFF00C853, 0xFFECEFF1),
     )
     val DESIGNS = mapOf(
         "keks" to listOf("klassisch", "pastell", "kraeftig"), "kreis" to listOf("klassisch", "pastell", "kraeftig"),
@@ -120,35 +122,29 @@ private fun heller(c: Color, d: Float): Color {
 }
 
 /** Umriss in s, beginnt oben und läuft im Uhrzeigersinn: Keks (Zacken als Kosinus über den Umfang, der Leuchtabschnitt liegt
- *  genau auf der Kante), Kreis (Keks ohne Zacken), oder halbe Pille (halb -1: am linken Rand, gerade Seite links; 1: rechts),
- *  deren runde Seite eine Hälfte davon ist, beim Keks also mit Zacken. */
-private fun umriss(design: String, zacken: Int, halb: Int, s: Size, versatz: Float = 0f, phase: Float = 0f) = Path().apply {
+ *  genau auf der Kante) oder Kreis (Keks ohne Zacken). Als halbe Pille (halb -1: am linken Rand, 1: rechts) ist s schmaler als
+ *  hoch: dieselbe ganze Form, die der Bildschirmrand abschneidet. nurSichtbar: nur das Stück im Bild, offen (für Timer und Bogen). */
+private fun umriss(design: String, zacken: Int, halb: Int, s: Size, versatz: Float = 0f, phase: Float = 0f, ziel: Path = Path(), nurSichtbar: Boolean = false) = ziel.apply {
+    reset()
     val tiefe = if (design == "keks") 0.08f else 0f
-    val n = 180
-    val oben = versatz
-    val unten = versatz + s.height
-    // Mitte und Halbmesser des runden Teils; die Pille ist breiter als ihr Halbkreis, der Rest ist gerade
-    val r = if (halb == 0) s.width / 2 else minOf(s.width, s.height / 2)
-    val mx = when { halb > 0 -> versatz + r; halb < 0 -> versatz + s.width - r; else -> versatz + s.width / 2 }
+    val r = if (halb == 0) s.width / 2 else s.height / 2
+    val mx = versatz + when { halb > 0 -> r; halb < 0 -> s.width - r; else -> s.width / 2 }
     val my = versatz + s.height / 2
-    // t wie beim ganzen Keks: 0 oben, π/2 rechts, π unten; die Pille zeigt die Hälfte zur Bildschirmmitte
-    val von = if (halb > 0) PI.toFloat() else 0f
-    val bis = if (halb == 0) 2 * PI.toFloat() else von + PI.toFloat()
-    val schritte = if (halb == 0) n else n / 2
-    if (halb > 0) { moveTo(mx, oben); lineTo(versatz + s.width, oben); lineTo(versatz + s.width, unten); lineTo(mx, unten) }
-    if (halb < 0) moveTo(versatz, oben)
-    for (i in 0..schritte) {
-        if (halb == 0 && i == schritte) break
-        val t = von + (bis - von) * i / schritte
-        // Pille: Zacken laufen zu den Ecken hin aus, sonst entsteht am Übergang zur Geraden eine Stufe
-        val d = if (halb == 0) tiefe else tiefe * sin(t - von)
-        val rt = r * (1 + d * cos(zacken * (t - phase))) / (1 + d) // phase: um phase gedrehter Keks
+    // t: 0 oben, π/2 rechts, π unten. Am Rand endet das sichtbare Stück dort, wo die Form aus dem Bild läuft
+    val offen = nurSichtbar && halb != 0
+    val grenze = if (offen) asin(((s.width - r) / r).coerceIn(-1f, 1f)) else 0f
+    val von = when { !offen -> 0f; halb > 0 -> PI.toFloat() - grenze; else -> -grenze }
+    val bis = if (offen) von + PI.toFloat() + 2 * grenze else 2 * PI.toFloat()
+    val n = 180
+    for (i in 0..n) {
+        if (!offen && i == n) break
+        val t = von + (bis - von) * i / n
+        val rt = r * (1 + tiefe * cos(zacken * (t - phase))) / (1 + tiefe) // phase: um phase gedrehter Keks
         val x = mx + rt * cos(t - PI.toFloat() / 2)
         val y = my + rt * sin(t - PI.toFloat() / 2) * if (halb == 0) s.height / s.width else 1f
-        if (halb == 0 && i == 0) moveTo(x, y) else lineTo(x, y)
+        if (i == 0) moveTo(x, y) else lineTo(x, y)
     }
-    if (halb < 0) lineTo(versatz, unten)
-    close()
+    if (!offen) close()
 }
 
 /** Körper, Kante und Zeichen der Blase in einem Design. Hell: farbiger Körper, dunkles Zeichen; dunkel: dunkler Körper,
@@ -179,7 +175,7 @@ internal fun BlasenBild(
             // der Versatz nach unten liefe mit dem Keks im Kreis
             .dropShadow(form, Shadow(7.dp, Color.Black, offset = DpOffset(0.dp, 4.dp), alpha = if (liest) 0.33f else 0.55f))
             .dropShadow(form, Shadow(7.dp, Color.Black, alpha = if (liest) 0.2f else 0.35f))
-            // Die halbe Pille dreht nicht als Ganzes (die gerade Seite bleibt am Rand), dort wandern die Zacken entlang der Kante
+            // Die halbe Pille dreht nicht als Ganzes (ihre Mitte ist nicht die des Keks), dort wandern die Zacken entlang der Kante
             .graphicsLayer { rotationZ = if (halb == 0) drehung() else 0f; alpha = if (liest) 0.75f else 1f }
             .then(if (halb == 0) Modifier.background(koerper, form) else Modifier)
             .drawWithCache {
@@ -187,15 +183,18 @@ internal fun BlasenBild(
                 val innen = Size(size.width - k, size.height - k)
                 val pfad = umriss(design, zacken, halb, innen, k / 2)
                 val koerperPfad = umriss(design, zacken, halb, size)
-                val messer = PathMeasure().apply { setPath(pfad, true) }
+                // Timer und Bogen laufen als halbe Pille nur über das sichtbare Stück
+                val messer = PathMeasure().apply { setPath(umriss(design, zacken, halb, innen, k / 2, nurSichtbar = true), halb == 0) }
                 val l = messer.length
                 val stueck = Path()
+                val koerperTemp = Path()
+                val randTemp = Path()
                 val schein = Stroke(k * 2.6f, cap = StrokeCap.Round)
                 val strich = Stroke(k, cap = StrokeCap.Round)
                 onDrawBehind {
                     val phase = if (halb != 0 && design == "keks") drehung() * PI.toFloat() / 180 else 0f
-                    if (halb != 0) drawPath(if (phase == 0f) koerperPfad else umriss(design, zacken, halb, size, 0f, phase), koerper)
-                    val rand = if (phase == 0f) pfad else umriss(design, zacken, halb, innen, k / 2, phase)
+                    if (halb != 0) drawPath(if (phase == 0f) koerperPfad else umriss(design, zacken, halb, size, 0f, phase, koerperTemp), koerper)
+                    val rand = if (phase == 0f) pfad else umriss(design, zacken, halb, innen, k / 2, phase, randTemp)
                     if (kante.alpha > 0f) drawPath(rand, kante, style = Stroke(k))
                     stueck.reset()
                     fuell()?.let { if (it > 0f) messer.getSegment(0f, it.coerceAtMost(1f) * l, stueck, true) }
@@ -289,44 +288,59 @@ private fun GlasBild(
     zeichen: @Composable (Color) -> Unit,
 ) {
     val grund = if (liest) Color(Aussehen.GRAU) else farbe
-    val schatten = remember { android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG) }
     Box(modifier.size(if (halb != 0) groesse * 0.6f else groesse, groesse).alpha(if (liest) 0.85f else 1f), contentAlignment = Alignment.Center) {
-        Canvas(Modifier.fillMaxSize()) {
+        Box(Modifier.fillMaxSize().drawWithCache {
             val r = size.height / 2
             val m = Offset(when { halb > 0 -> r; halb < 0 -> size.width - r; else -> size.width / 2 }, r)
             val kreis = Path().apply { addOval(Rect(m, r)) }
             val k = 1.dp.toPx()
-            val druck = if (gedrueckt()) 1f else 0f
-            // Weicher Schatten nur außen: unter dem Glas sähe man ihn durch
-            clipPath(kreis, ClipOp.Difference) {
-                drawIntoCanvas {
-                    schatten.color = android.graphics.Color.argb(if (liest) 30 else 45, 0, 0, 0)
-                    schatten.maskFilter = android.graphics.BlurMaskFilter(8 * k, android.graphics.BlurMaskFilter.Blur.NORMAL)
-                    it.nativeCanvas.drawCircle(m.x, m.y + 3 * k, r, schatten)
+            val schatten = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = android.graphics.Color.argb(if (liest) 30 else 45, 0, 0, 0)
+                maskFilter = android.graphics.BlurMaskFilter(8 * k, android.graphics.BlurMaskFilter.Blur.NORMAL)
+            }
+            val innenKante = Brush.verticalGradient(
+                0f to WEISS.copy(alpha = 0.45f), 0.16f to Color.Transparent,
+                0.86f to Color.Transparent, 1f to WEISS.copy(alpha = 0.1f), startY = m.y - r, endY = m.y + r,
+            )
+            val keulenPinsel = Brush.sweepGradient(*KEULEN, center = m)
+            val randFarbeBasis = Brush.radialGradient(0.55f to Color.Transparent, 1f to grund, center = m, radius = r)
+            val innenStrich = Stroke(2 * k)
+            val grundStrich = Stroke(1.2f * k)
+            val keulenStrich = Stroke(1.4f * k)
+            val fuellStrich = Stroke(3 * k, cap = StrokeCap.Round)
+            // Füllbogen: ganz ab oben rundherum, als halbe Pille nur über den Teil im Bild
+            val halbWeite = if (halb == 0) 180f else 180f - Math.toDegrees(acos(((size.width - r) / r).coerceIn(-1f, 1f).toDouble())).toFloat()
+            val bogenAb = when { halb > 0 -> 180f - halbWeite; halb < 0 -> -halbWeite; else -> -90f }
+            val bogen = 2 * halbWeite
+            val fuellOffset = Offset(m.x - r + 1.5f * k, m.y - r + 1.5f * k)
+            val fuellSize = Size(2 * r - 3 * k, 2 * r - 3 * k)
+            onDrawBehind {
+                val druck = if (gedrueckt()) 1f else 0f
+                // Weicher Schatten nur außen: unter dem Glas sähe man ihn durch
+                clipPath(kreis, ClipOp.Difference) {
+                    drawIntoCanvas { it.nativeCanvas.drawCircle(m.x, m.y + 3 * k, r, schatten) }
+                }
+                val toenung = (if (milchig) 0.2f else 0.14f) * rest().coerceIn(0f, 1f)
+                clipPath(kreis) {
+                    if (!milchig) drawCircle(Color.Black.copy(alpha = 0.14f), r, m) // klar: leicht abgedunkelt wie Apples Clear
+                    drawCircle(WEISS.copy(alpha = (if (milchig) 0.14f else 0.04f) + (if (weich) 0f else 0.16f) + 0.08f * druck), r, m)
+                    drawCircle(grund.copy(alpha = toenung), r, m)
+                    // Farbe sammelt sich zum Rand hin, die Mitte bleibt klarer
+                    drawCircle(randFarbeBasis, r, m, alpha = (toenung * 1.6f).coerceIn(0f, 1f))
+                    // Innenkante: oben hell, unten schwach (Licht von oben fällt durch das Glas)
+                    drawCircle(innenKante, r - 1.6f * k, m, style = innenStrich)
+                }
+                // Kante: dünne Grundlinie, darauf die Lichtkeulen
+                drawCircle(WEISS.copy(alpha = 0.16f), r - 0.6f * k, m, style = grundStrich)
+                rotate(225f + (lauf()?.let { it * 360f } ?: licht()), m) {
+                    drawCircle(keulenPinsel, r - 0.6f * k, m, alpha = 0.75f + 0.25f * druck,
+                        style = keulenStrich, blendMode = BlendMode.Plus)
+                }
+                fuell()?.let {
+                    drawArc(WEISS.copy(alpha = 0.9f), bogenAb, bogen * it.coerceIn(0f, 1f), false, fuellOffset, fuellSize, style = fuellStrich)
                 }
             }
-            val toenung = (if (milchig) 0.2f else 0.14f) * rest().coerceIn(0f, 1f)
-            clipPath(kreis) {
-                if (!milchig) drawCircle(Color.Black.copy(alpha = 0.14f), r, m) // klar: leicht abgedunkelt wie Apples Clear
-                drawCircle(WEISS.copy(alpha = (if (milchig) 0.14f else 0.04f) + (if (weich) 0f else 0.16f) + 0.08f * druck), r, m)
-                drawCircle(grund.copy(alpha = toenung), r, m)
-                // Farbe sammelt sich zum Rand hin, die Mitte bleibt klarer
-                drawCircle(Brush.radialGradient(0.55f to Color.Transparent, 1f to grund.copy(alpha = toenung * 1.6f), center = m, radius = r), r, m)
-                // Innenkante: oben hell, unten schwach (Licht von oben fällt durch das Glas)
-                drawCircle(Brush.verticalGradient(0f to WEISS.copy(alpha = 0.45f), 0.16f to Color.Transparent,
-                    0.86f to Color.Transparent, 1f to WEISS.copy(alpha = 0.1f), startY = m.y - r, endY = m.y + r), r - 1.6f * k, m, style = Stroke(2 * k))
-            }
-            // Kante: dünne Grundlinie, darauf die Lichtkeulen
-            drawCircle(WEISS.copy(alpha = 0.16f), r - 0.6f * k, m, style = Stroke(1.2f * k))
-            rotate(225f + (lauf()?.let { it * 360f } ?: licht()), m) {
-                drawCircle(Brush.sweepGradient(*KEULEN, center = m), r - 0.6f * k, m, alpha = 0.75f + 0.25f * druck,
-                    style = Stroke(1.4f * k), blendMode = BlendMode.Plus)
-            }
-            fuell()?.let {
-                drawArc(WEISS.copy(alpha = 0.9f), -90f, 360f * it.coerceIn(0f, 1f), false, Offset(m.x - r + 1.5f * k, m.y - r + 1.5f * k),
-                    Size(2 * r - 3 * k, 2 * r - 3 * k), style = Stroke(3 * k, cap = StrokeCap.Round))
-            }
-        }
+        })
         // Milchig: weißes Zeichen mit weichem Schatten. Klar: das Zeichen ist selbst aus Glas, fast durchsichtig mit hellem Umriss
         Box(contentAlignment = Alignment.Center) {
             if (milchig) {

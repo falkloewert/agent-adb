@@ -3,7 +3,7 @@
 A [Claude Code](https://claude.com/claude-code) plugin that lets the agent drive your real Android phone over adb, and shows it on the phone while it does:
 
 - a floating bubble: grey eye while the agent only reads, a countdown before it takes over, spinning while it works
-- a glowing screen edge in the state's colour (blue working, white idle, purple paused, orange question, red stuck, green done)
+- a glowing screen edge in the state's colour (blue working, white idle, purple paused, orange question, green done; after 3 min without a command it goes quietly back to the eye, after 20 min it ends the run by itself)
 - tap the bubble to pause the agent, type an instruction, continue or cancel
 - the agent asks you on the phone when it needs you (unlock, password, 2FA) and waits for your answer
 - touching the screen yourself makes the agent wait and re-check the screen instead of tapping blindly
@@ -32,7 +32,7 @@ Claude Code asks before each new kind of command. You can allow `agent-adb` perm
 
 | Part | What it does |
 |---|---|
-| Android app (`app/`) | Draws edge and bubble, shows questions and notifications, plays announcements. No internet permission. APK on the [releases page](https://github.com/falkloewert/agent-adb/releases). |
+| Android app (`app/`) | Draws edge and bubble, shows questions and notifications, plays announcements. Goes online only when you tap "Check" under Update. APK on the [releases page](https://github.com/falkloewert/agent-adb/releases). |
 | `agent-adb` (`bin/`) | Starts and ends a session (`start`, `end`), asks questions (`ask`), holds the lock between agent sessions. |
 | `agent-adb adb …` | While a session runs, every adb command through this wrapper sends a heartbeat to the app and first checks whether you paused, cancelled or touched the screen. Outside a session it passes commands through to the real adb. |
 | `agent-adb ui …` | Reads the elements on screen and taps, long-presses or drags them by text or id. Fast with the app's optional accessibility service (`agent-adb ui on`), otherwise through uiautomator. Goes through the same wrapper. |

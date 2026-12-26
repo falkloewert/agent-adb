@@ -8,15 +8,19 @@
   agent-adb ui drag <from> <to> [hold=ms]  press 600 ms, move, hold at the target (default 300 ms), release
   agent-adb ui wait <sel> [s]            until the element is there (default 10 s), exit 1 if not
   agent-adb ui gesture "x,y,ms;x,y,ms"   raw waypoints: down at the first point for ms, move to the next in ms, release
+  agent-adb ui type [<sel>] "<text>"     put text into the field (default: the focused one), replacing its content, without
+                                         the keyboard: no autocorrect, no space after dots, umlauts work. Checks the field
+                                         afterwards; if it did not take the text, pastes it via the clipboard (overwrites it)
 <sel>: id=<resource-id>, text=<text> or desc=<content-desc>, alternatives with | (text=Wi-Fi|WLAN), extra conditions
 with & (id=switchWidget&checked=true), fallbacks with ; (id=wifi;text=Wi-Fi). Exact match (case-insensitive) first, else
 contains. <from>/<to> may also be x,y; <to> may be edge=left|right|top|bottom.
 Every call goes through the wrapper (blue edge, countdown, touch check) like `agent-adb adb shell input tap`. If the user
 touched the screen, tap/long/drag/gesture do nothing and exit 6; tree and wait still read the screen and exit 8.
-Without the service everything falls back to uiautomator and input (stderr says so); drag then ignores hold, gesture fails.
+Without the service everything falls back to uiautomator and input (stderr says so); drag then ignores hold, gesture fails,
+type taps <sel> and uses `input text` (keyboard: autocorrect, ASCII only).
 Exit: 0 done, 1 not found or not active, 2 usage, 3/4/5/6/8 as for `agent-adb adb`.
 ponytail: der Baum kommt bei Spielen, Canvas und Kamera leer oder grob, dann Screenshot und Koordinaten."""
-import json, os, re, shlex, shutil, subprocess, sys, time
+import base64, json, os, re, shlex, shutil, subprocess, sys, time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -186,6 +190,46 @@ def geste(punkte, dienst, ersatz):
     return r
 
 
+def tippen(sel, text):
+    """Text ins Feld über die Bedienungshilfe (Bedienhilfe.text): erst setzen, steht er danach nicht im Feld, einfügen.
+    Der Text geht als Base64 durch die Shell und landet weder im Log der Hülle noch im Protokoll der App."""
+    r, knoten, dienst = baum_bis(*([sel] if sel else []))
+    k = finde(knoten, sel) if sel else None
+    if sel and not k:
+        print(f"agent-adb ui: {sel} not found", file=sys.stderr)
+        return 1
+    if not dienst:
+        print("agent-adb ui: without the accessibility service text goes through the keyboard (`input text`: autocorrect, "
+              "ASCII only). Check the field afterwards, or `agent-adb ui on`.", file=sys.stderr)
+        tipp = f"input tap {mitte(k)[0]} {mitte(k)[1]} && " if k else ""
+        return nach_marke(MARKE_JETZT, tipp + "input text " + shlex.quote(text.replace(" ", "%s")))[0]
+    b64 = base64.b64encode(text.encode()).decode()
+    rahmen = ",".join(map(str, k["_b"])) if k else ""
+    for weg in ("setzen", "einfuegen"):
+        _, aus = nach_marke(MARKE_JETZT, broadcast("text", "--es", "weg", weg, "--es", "b64", b64, *(("--es", "rahmen", rahmen) if rahmen else ())))
+        m = re.search(r"result=(\d+)(?:, data=\"(.*)\")?", aus, re.S)
+        grund = m.group(2) if m and m.group(2) else ""
+        if m and m.group(1) == "1" and grund in ("ok", "passwort"):
+            if weg == "einfuegen":
+                print("agent-adb ui: the field ignored set text, pasted via the clipboard instead.", file=sys.stderr)
+            return 0
+        if m and m.group(1) == "1":  # anders:<was das Feld zeigt>
+            print(f"agent-adb ui: after {'setting' if weg == 'setzen' else 'pasting'} the field shows "
+                  f"{json.dumps(grund.removeprefix('anders:'), ensure_ascii=False)}"
+                  + (", trying paste." if weg == "setzen" else ". Check the field (input filter, formatting?)."), file=sys.stderr)
+            continue
+        if weg == "setzen" and grund == "abgelehnt":
+            continue  # Feld lehnt Setzen ab: einfügen versuchen
+        print("agent-adb ui: text not entered: " + {
+            "ohne-fokus": "no field has the input focus, tap the field first or pass a selector",
+            "nicht-da": f"{sel} is gone from the screen",
+            "kein-feld": f"{sel} is no input field (select the field itself, e.g. by id)",
+            "abgelehnt": "the field refuses both set text and paste",
+        }.get(grund, grund or aus.strip()[-200:]), file=sys.stderr)
+        return 1
+    return 1
+
+
 def baum_bis(*sels):  # Baum, bis alle Ziele da sind oder AGENT_ADB_FRIST (s, Abläufe: Seite lädt noch) abgelaufen ist
     bis = time.time() + float(os.environ.get("AGENT_ADB_FRIST", 0))
     while True:
@@ -223,7 +267,7 @@ def main(a):
         return 2
     global W
     w, rest = a[0], a[1:]
-    W = w if w in ("on", "off", "tree", "tap", "long", "drag", "wait", "gesture") else ""  # fürs Befehlslog der Hülle
+    W = w if w in ("on", "off", "tree", "tap", "long", "drag", "wait", "gesture", "type") else ""  # fürs Befehlslog der Hülle
     if w == "status":
         da = status()
         print("active" if da else "not active (enable with `agent-adb ui on`)")
@@ -303,6 +347,8 @@ def main(a):
         if not dienst:
             print("agent-adb ui: without the service the hold at the target is skipped.", file=sys.stderr)
         return geste([(*von, 600), (*nach, 400), (*nach, halte)], dienst, f"input draganddrop {von[0]} {von[1]} {nach[0]} {nach[1]} 1000")
+    if w == "type" and rest:
+        return tippen(rest[0] if len(rest) > 1 else None, rest[-1])
     if w == "gesture" and rest:
         r, _, dienst, _ = baum()  # Hülle und Fingerprüfung; prüft nebenbei, ob der Dienst läuft
         nach_baum(r, 6)
