@@ -8,7 +8,7 @@ A [Claude Code](https://claude.com/claude-code) plugin that lets the agent drive
 - the agent asks you on the phone when it needs you (unlock, password, 2FA) and waits for your answer
 - touching the screen yourself makes the agent wait and re-check the screen instead of tapping blindly
 - several agent sessions take turns instead of fighting over the phone
-- optional spoken announcements with a local [Piper](https://github.com/rhasspy/piper) voice, optional push via [ntfy](https://ntfy.sh)
+- optional spoken announcements with a local [Piper](https://github.com/rhasspy/piper) voice
 
 ## Install
 
@@ -38,7 +38,7 @@ Claude Code asks before each new kind of command. You can allow `agent-adb` perm
 | `agent-adb ui …` | Reads the elements on screen and taps, long-presses or drags them by text or id. Fast with the app's optional accessibility service (`agent-adb ui on`), otherwise through uiautomator. Goes through the same wrapper. |
 | Skills | `control-phone` (how to drive the phone), `setup-phone` (first-time setup). |
 
-Configuration (optional) lives in `~/.config/agent-adb/config.env`: `DEVICE` (device serial or `ip:port`, otherwise the only connected device), `LANGUAGE` (`en` or `de`, language on the phone), `PIPER` and `VOICE` (Piper binary and voice model), and five ntfy values. Details in the [control-phone skill](skills/control-phone/SKILL.md).
+Configuration (optional) lives in `~/.config/agent-adb/config.env`: `DEVICE` (device serial or `ip:port`, otherwise the only connected device), `LANGUAGE` (`en` or `de`, language on the phone), and `PIPER` / `VOICE` (Piper binary and voice model). Details in the [control-phone skill](skills/control-phone/SKILL.md).
 
 ## Add your device
 

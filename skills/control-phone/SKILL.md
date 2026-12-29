@@ -19,7 +19,7 @@ Phone makers change Android in ways that matter for adb. Once per device: `adb s
 1. Before the first action: `agent-adb start "<what you are doing>"`. It is quiet: a grey bubble with an eye, no edge, notification "Agent is reading". The user may keep using the phone.
 2. Background commands (`dumpsys`, `pull`, `push`, `install`, `pm list`, `getprop`, `logcat`, …) run straight away and keep the grey eye.
 3. The first command that needs the screen (`screencap`, `uiautomator`, `agent-adb ui`, `input`, `am start`, `am broadcast`, `cmd activity start-activity`, `settings put`, …) takes over the phone: screen stays on for 30 min, the user is asked to unlock, a blue edge appears, 5 s countdown, then your command runs. Once the edge has turned white (15 s without any adb command), the next reading command switches the phone back to the eye. Screenshots and screen recordings never show the bubble or the edge (`AGENT_ADB_OVERLAY=1` keeps them in; before Android 13 recordings still show them). While `screenrecord` runs, the phone shows “Recording screen”.
-4. Right after your last step on the phone, not at the end of your whole task (also on errors or abort): `agent-adb end "<one sentence: what you did or changed>"`; `start` again if you need the phone later (sentence optional, no secrets or typed input). The phone shows "Agent done, phone free" and restores the screen timeout. The app's history lists the last 20 runs (purpose, start to end, done or cancelled, your sentence, command names with counts, never arguments).
+4. Right after your last step on the phone, not at the end of your whole task (also on errors or abort): `agent-adb end "<one sentence: what you did or changed>"`; `start` again if you need the phone later (sentence optional, no secrets or typed input). The phone shows "Agent done, phone free" (if the screen was active; pure background/read-only runs end quietly without announcement) and restores the screen timeout. The app's history lists the last 20 runs (purpose, start to end, done or cancelled, your sentence, command names with counts, never arguments).
 
 Set a Bash timeout of at least 300000 ms on adb commands that change something (a takeover can wait for the user to unlock), and 600000 ms on `agent-adb start`, `wait` and `ask`.
 
@@ -29,7 +29,7 @@ Set a Bash timeout of at least 300000 ms on adb commands that change something (
 |---|---|---|
 | 3 | User pressed "Disconnect" | `agent-adb end`, ask in chat |
 | 4 | User tapped the bubble or "I need the device" (command did not run) | `agent-adb wait` until exit 0; after 30 min of pause it says so, then ask in chat. If it prints an instruction from the user, follow it like a chat message |
-| 4 from `start`, or with stderr "phone held by" | Another agent session holds the phone (stderr names it) | Do not interfere with raw adb, ask the user |
+| 4 with stderr "screen held by" or package conflict | Another agent session holds the screen (or the package conflicts with it) | Call `agent-adb wait` (Bash timeout 600000 ms) or ask the user; do not interfere with raw adb |
 | 5 | Phone stays locked | `agent-adb end`, ask in chat |
 | 7 from `start` | Phone not reachable (wireless adb is off after a phone restart, or the address changed) | Tell the user; reconnect as in skill setup-phone, step 6 |
 | 6 | User touched the screen (not the bubble); the wrapper waited until 5 s after their finger left the screen (also during long swipes), command did not run | Check the screen (`agent-adb ui tree` or screenshot) before repeating, never blindly |
@@ -51,16 +51,15 @@ Set a Bash timeout of at least 300000 ms on adb commands that change something (
 
 ### Other commands
 
-- `agent-adb who`: who holds the phone, who waits.
+- `agent-adb who`: who holds the screen, who runs in the background, who waits.
 - `agent-adb log [seconds]`: the app's log (taps, states, timings).
-- Several agent sessions share one phone: `start` reserves it for your session (thread id from `T3CODE_THREAD_ID` or `CLAUDE_CODE_SESSION_ID`) and waits up to 9 min if it is taken. The lock expires when your Claude process ends or after 20 min without a call. Raw adb without `start` ignores the lock, so also app tests (`am force-stop`, `adb install`) only while you hold the phone.
+- Several agent sessions share one phone: `start` registers your session in the background immediately (grey eye, no queue), so multiple sessions can read, push/pull files, or install unrelated apps in parallel (installs serialize briefly via a local lock; installing/uninstalling the overlay app or a package used/open in an active screen session still exits 4). The exclusive screen lock is only taken on the first screen command (waits up to 90 s automatically), `ask`, `wait`, or `start --screen` (waits up to 9 min). Locks expire when your Claude process ends or after 20 min without a call. Raw adb without `start` ignores the lock, so also app tests (`am force-stop`, `adb install`) only while you hold the phone.
 
-### Optional: voice and push
+### Optional: voice and config
 
 In `~/.config/agent-adb/config.env` (mode 600, `KEY=value` lines):
 - `LANGUAGE=de` or `LANGUAGE=en` (default): language of notifications and announcements on the phone. Messages to you on stderr are always English.
 - `PIPER=/path/to/piper`, `VOICE=/path/to/voice.onnx`: the phone announces start, questions and end with a [Piper](https://github.com/rhasspy/piper) voice. The user sets voice on/off and volume in the app. `AGENT_ADB_VOICE=0` mutes one call.
-- `NTFY_BASE`, `TOPIC`, `TOPIC_ANTWORT`, `TOKEN_AGENT`, `TOKEN_ANTWORT`: push via [ntfy](https://ntfy.sh) as fallback when the app notification is not visible (all five or none). `AGENT_ADB_NTFY=1` in the environment always sends via ntfy.
 - `AGENT_ADB_WAIT=<seconds>`: how long `start` waits for another session to free the phone (default 540).
 
 ## Seeing the screen

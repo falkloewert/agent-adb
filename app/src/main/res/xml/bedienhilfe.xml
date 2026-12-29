@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Nur Baum und Gesten auf Anfrage des Agenten (Bedienung.java). Ereignisse nur, damit der Knotenspeicher vor Android 14 frisch
-     bleibt (ab 14 leert Bedienhilfe ihn vor jedem Baum). -->
+<!-- Nur Baum und Gesten auf Anfrage des Agenten (Bedienung.java). Vor Android 14 nur Fensterwechsel (kein
+     typeWindowContentChanged, das den Prozess bei jeder kleinen Änderung weckt); ab Android 14 siehe xml-v34/bedienhilfe.xml. -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
     android:description="@string/bedienhilfe_text"
-    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowsChanged|typeWindowContentChanged"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowsChanged"
     android:accessibilityFeedbackType="feedbackGeneric"
     android:accessibilityFlags="flagReportViewIds|flagIncludeNotImportantViews|flagRetrieveInteractiveWindows"
     android:canRetrieveWindowContent="true"

@@ -10,7 +10,7 @@ import android.content.Intent;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-/** Meldung wie per ntfy, nur ohne Internet. Start: am broadcast -f 0x20 -n io.github.falkloewert.agentadb/.Meldung --es meldung '<json>'
+/** App-Benachrichtigung mit Ton, Zeitanzeige und Knöpfen. Start: am broadcast -f 0x20 -n io.github.falkloewert.agentadb/.Meldung --es meldung '<json>'
  *  json: {"titel", "text", "prio" (5 dringend, sonst normal), "knoepfe": [["Weiter", "123:ok"], …],
  *  "uhr": ms (Zeitanzeige), "rueckwaerts": true (Uhr zählt bis uhr herunter, sonst seit uhr hoch),
  *  "halt": true (entfällt, solange die Blase im Halt steht, sie meldet dann selbst)}. Ohne Titel: Meldung weg.

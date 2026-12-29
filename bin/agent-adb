@@ -15,8 +15,9 @@
   agent-adb say "text"            only speak, do not wait
   agent-adb wait                  after exit 4: waits up to 570 s for "Resume" and prints the user's message;
                                   exit 4: call `wait` again; exit 3 after 10 min of pause (disconnected, like "Disconnect agent")
-  agent-adb end ["result"]        restores the screen timeout, notification "Agent done, device free" (after the user
-                                  cancelled: "Agent cancelled", without green). The optional sentence (what was done
+  agent-adb end ["result"]        restores the screen timeout; if the screen was active, shows "Agent done, device free"
+                                  (after the user cancelled: "Agent cancelled", without green); pure background/read-only
+                                  runs end quietly without announcement. The optional sentence (what was done
                                   or changed, no secrets) shows in the app's history. Call it right after your last
                                   step on the phone, not at the end of the whole task; `start` again if you need it later
   agent-adb flow <name> [p=v …]   run a saved flow (JSON in ~/.config/agent-adb/flows or the plugin): each step goes
@@ -30,15 +31,18 @@ Device: AGENT_ADB_DEVICE=<serial or ip:port> (environment), else ANDROID_SERIAL,
 connected device. `start` exits 7 if that device is not reachable (after a phone restart wireless adb is off again).
 Config: ~/.config/agent-adb/config.env (mode 600, optional, KEY=value lines): DEVICE; LANGUAGE (de or en, default en:
 language on the phone); PIPER (else piper on PATH); VOICE (Piper voice model, in the language of LANGUAGE; without it
-no announcements); ntfy only with all five of NTFY_BASE, TOPIC, TOPIC_ANTWORT, TOKEN_AGENT, TOKEN_ANTWORT, used when
-the app notification is not visible (app missing, notifications off, phone gone) or always with AGENT_ADB_NTFY=1.
+no announcements).
 AGENT_ADB_VOICE=0 mutes one call. Voice on/off and volume are set in the app.
-Several agents: `start` reserves the phone for this session (T3CODE_THREAD_ID, else CLAUDE_CODE_SESSION_ID). If
-another session holds it, `start` waits up to 9 min (AGENT_ADB_WAIT in s; set a Bash timeout of 600000 ms) and
-otherwise exits 4 naming the holder; `ask` and `say` exit 4 at once, `end` of a foreign session does nothing. The lock
-expires when the agent process (CLAUDE_PID) is gone or after 20 min without a call. 3 min without a command the app goes
-quietly back to the eye (the next disturbing command counts down again only if the user touched the screen since), after 20 min it ends the run by itself (the next
-command exits 9: `start` again). A Claude Code hook ends the run when the turn ends (turn_end_hook in agent-adb-hook).
+Several agents: `start` registers this session in the background (grey eye, no queue: several sessions may read, push,
+pull or install unrelated apps in parallel; `install`/`uninstall` of the overlay app or of an app currently open in an
+active screen session still blocks with exit 4). Only the first screen command (`uebernehme`), `ask`, or `start --screen`
+reserves the exclusive screen lock (at most one session). If another session holds the screen, `start --screen`, `wait`
+and `ask` wait up to 9 min (AGENT_ADB_WAIT in s; set a Bash timeout of 600000 ms), and an automatic `uebernehme` waits up
+to 90 s (AGENT_ADB_SCREEN_WAIT) before exiting 4 naming the holder. `say` exits 4 at once if another session holds the
+screen, `end` of a foreign session does nothing. Locks expire when the agent process (CLAUDE_PID) is gone or after 20 min
+without a call. 3 min without a command the app goes quietly back to the eye (the next disturbing command counts down
+again only if the user touched the screen since), after 20 min it ends the run by itself (the next command exits 9:
+`start` again). A Claude Code hook ends the run when the turn ends (turn_end_hook in agent-adb-hook).
 If the phone is locked at takeover, the user is asked to unlock; still locked after 90 s: exit 5, then call `end`.
 State lives in ~/.cache/agent-adb-<device>*, generated speech in ~/.cache/agent-adb-voice; `end` deletes speech
 not used for 7 days, here and on the phone. The wrapper's command log (names only) is in ~/.local/state/agent-adb.
@@ -53,7 +57,7 @@ if sys.argv[1:2] in (["adb"], ["ui"]):  # Hülle bzw. agent-adb-ui ersetzt diese
     # vor den übrigen Imports, spart ~45 ms je Aufruf
     ziel = os.path.join(os.path.dirname(os.path.realpath(__file__)), "agent-adb-wrapper" if sys.argv[1] == "adb" else "agent-adb-ui")
     os.execv(ziel, [ziel, *sys.argv[2:]])
-import fcntl, hashlib, json, math, random, re, shlex, shutil, sqlite3, subprocess, time, urllib.parse, urllib.request
+import fcntl, hashlib, json, math, random, re, shlex, shutil, sqlite3, subprocess, time, urllib.parse
 from pathlib import Path
 T0 = time.time()
 os.umask(0o077)  # Log, Verlauf und Zustand nur für diesen Nutzer: Zweck und Ergebnis-Satz sind Texte des Agenten
@@ -74,7 +78,6 @@ if sys.argv[1:2] in ([], ["-h"], ["--help"], ["help"]):
     sys.exit(__doc__.split("ponytail")[0])
 if not shutil.which("adb"):
     sys.exit("agent-adb: adb not found. Install Android platform-tools and put adb on PATH")
-NTFY = all(C.get(k) for k in ("NTFY_BASE", "TOPIC", "TOPIC_ANTWORT", "TOKEN_AGENT", "TOKEN_ANTWORT"))
 def einziges():  # Seriennummer des einzigen verbundenen Geräts, sonst ""
     try:
         z = subprocess.run(["adb", "devices"], capture_output=True, text=True, timeout=10).stdout.splitlines()[1:]
@@ -292,15 +295,17 @@ def verlauf(frei=False):
                         l["befehle"][teil] = l["befehle"].get(teil, 0) + 1
     s = sperre()
     b = None if frei else s["besitzer"]
+    bg = {} if frei else s["hintergrund"]
     jetzt = time.time()
 
     def wer(thread, zweck, seit_):
         titel, link = t3(thread)
         return {"titel": titel or "Agent", "zweck": zweck, "seit": int(seit_), "link": link}
 
+    aktiv = ({(b["thread"], b["seit"])} if b else set()) | {(t_, h["seit"]) for t_, h in bg.items()}
     raus = []
     for l in sorted(laeufe.values(), key=lambda l: l["von"], reverse=True)[:20]:
-        laeuft = l["bis"] is None and b is not None and b["thread"] == l["thread"] and b["seit"] == l["von"]
+        laeuft = l["bis"] is None and (l["thread"], l["von"]) in aktiv
         if l["halt_ab"] is not None:  # Halt ohne „weiter“: bis jetzt (läuft) bzw. bis zum letzten Befehl zählen
             l["haltzeit"] += max(0, (jetzt if laeuft else l.get("letzte", l["halt_ab"])) - l["halt_ab"])
         titel, link = t3(l["thread"])
@@ -322,16 +327,36 @@ def verlauf_schicken(frei=False):  # nur der Besitzer ruft es (start, ende): War
         print("agent-adb: history not sent:", e, file=sys.stderr)
 
 
-def rand(zustand, ansage=None, frage=None, trennansage=None):  # Leuchtrand-App; fehlt sie, passiert nichts. zustand None: Rand bleibt
+def auge_info(bg):
+    """Text für die Augen-Karte bei einem oder mehreren Hintergrund-Agenten: (Zeile, Zweck, Link)."""
+    alle = sorted(bg.values(), key=lambda x: x.get("seit", 0))
+    if not alle:
+        return None
+    if len(alle) == 1:
+        h = alle[0]
+        titel, link = t3(h["thread"]) if h["thread"] != "ohne-thread" else (None, None)
+        zeile = f"{titel or h.get('name') or programm()} · {T('seit', 'since')} {time.strftime('%H:%M', time.localtime(h['seit']))}"
+        return zeile, h.get("zweck", ""), link
+    zeile = T(f"{len(alle)} Agenten im Hintergrund", f"{len(alle)} agents in the background")
+    zweck = " · ".join(h.get("zweck") or h.get("name") or "Agent" for h in alle)
+    return zeile, zweck, None
+
+
+def rand(zustand, ansage=None, frage=None, trennansage=None, info=None):  # Leuchtrand-App; fehlt sie, passiert nichts. zustand None: Rand bleibt
     datei = stimme(ansage) if ansage else None
-    fid = start_lesen().get("fid") if zustand else None  # Blase zum Anhalten, solange `start` gilt
-    zeile, link = agent() if fid else (None, None)
+    st = start_lesen()
+    fid = st.get("fid") if zustand else None  # Blase zum Anhalten, solange `start` gilt
+    if info:
+        zeile, zweck, link = info
+    else:
+        zeile, link = agent() if fid else (None, None)
+        zweck = st.get("was", "")
     if zustand or datei:
         adb("am", "start-foreground-service", "-n", "io.github.falkloewert.agentadb/.RandDienst",
             *(["--es", "zustand", zustand] if zustand else []), *(["--es", "fid", fid] if fid else []), *(["--es", "ansage", datei] if datei else []),
             *(["--es", "trennansage", trennansage] if trennansage else []),  # spielt die App selbst, sobald der Nutzer trennt
             *(["--es", "frage", shlex.quote(frage)] if frage else []),  # Sprechblase an der Blase
-            *(["--es", "agent", shlex.quote(zeile), "--es", "zweck", shlex.quote(start_lesen().get("was", ""))] if fid else []),
+            *(["--es", "agent", shlex.quote(zeile), "--es", "zweck", shlex.quote(zweck)] if fid else []),
             *(["--es", "link", shlex.quote(link)] if fid and link else []))  # Pause-Karte: wer arbeitet, antippbar in den T3-Chat
 
 
@@ -364,7 +389,8 @@ def lebt(pid):
 
 def sperre(aendern=None):
     """Liest die Sperre unter flock, räumt Verwaistes weg und lässt aendern(s) den Stand anpassen.
-    s = {"besitzer": {...} oder None, "wartend": {thread: {...}}}. Gibt den neuen Stand zurück."""
+    s = {"besitzer": {...} oder None (Bildschirm exklusiv), "hintergrund": {thread: {...}} (parallel), "wartend": {thread: {...}}}.
+    Gibt den neuen Stand zurück."""
     SPERRE.parent.mkdir(parents=True, exist_ok=True)
     with open(SPERRE.with_name(SPERRE.name + ".lock"), "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -373,12 +399,20 @@ def sperre(aendern=None):
         except (OSError, ValueError):
             s = {}
         s.setdefault("besitzer", None)
+        s.setdefault("hintergrund", {})
         s.setdefault("wartend", {})
-        s["getrennt"] = {t: g for t, g in s.get("getrennt", {}).items() if time.time() - g["zeit"] < 86400}
-        b, jetzt = s["besitzer"], time.time()
-        # Lebenszeichen der Hülle (PULS) zählen mit, sonst verfiele die Sperre mitten in reiner adb-Arbeit
+        jetzt = time.time()
+        s["getrennt"] = {t: g for t, g in s.get("getrennt", {}).items() if jetzt - g["zeit"] < 86400}
+        b = s["besitzer"]
+        # Lebenszeichen der Hülle (PULS) zählen für den Bildschirm-Besitzer mit, sonst verfiele die Sperre mitten in reiner adb-Arbeit
         if b and (not lebt(b.get("pid")) or jetzt - max(b["zuletzt"], PULS.stat().st_mtime if PULS.exists() else 0) > VERFALL):
             s["besitzer"] = None
+            b = None
+        s["hintergrund"] = {
+            t: h for t, h in s["hintergrund"].items()
+            if isinstance(h, dict) and (not b or b.get("thread") != t)
+            and lebt(h.get("pid")) and jetzt - (h.get("zuletzt") or 0) <= VERFALL
+        }
         s["wartend"] = {t: w for t, w in s["wartend"].items() if lebt(w["pid"])}
         if aendern:
             aendern(s)
@@ -388,9 +422,16 @@ def sperre(aendern=None):
         return s
 
 
-def fremd(s):  # Besitzer, wenn ein anderer Thread das Handy hat
+def fremd(s):  # Bildschirm-Besitzer, wenn ein anderer Thread den Bildschirm hat
     b = s["besitzer"]
     return b if b and b["thread"] != ICH else None
+
+
+def meine_info(s):  # eigener Eintrag in besitzer oder hintergrund, sonst None
+    b = s["besitzer"]
+    if b and b["thread"] == ICH:
+        return b
+    return s["hintergrund"].get(ICH)
 
 
 def wer_text(b):
@@ -407,16 +448,42 @@ def app_getrennt():  # die App hat Blase, Rand, Ansage und Meldung beim Trennen 
     return adb("cat", APPDIR + "/zustand 2>/dev/null") == "getrennt"
 
 
+def alle_hintergrund_trennen(text=""):
+    """Der Nutzer hat am Auge getrennt: alle laufenden Hintergrund-Agenten beenden, anderen Threads die Nachricht aufheben."""
+    alle = {}
+
+    def f(s):
+        alle.update(s["hintergrund"])
+        s["hintergrund"] = {}
+        jetzt = time.time()
+        for t in alle:
+            if t != ICH:
+                s["getrennt"][t] = {"zeit": jetzt, "nachricht": text}
+
+    sperre(f)
+    for t, h in alle.items():
+        ereignis("ende", t, seit=h.get("seit"), ergebnis="abgebrochen", satz="")
+    START.unlink(missing_ok=True)
+    return ICH in alle
+
+
 def abgeben():
-    """In `start`, das Handy gehört schon diesem Thread: Hat der Nutzer den Lauf davor getrennt und dessen Agent weiß es noch nicht,
-    den Lauf abschließen und die Nachricht für ihn aufheben (die Hülle gibt sie bei seinem nächsten Befehl aus). True: der war ich selbst."""
+    """Prüft, ob der Nutzer den Lauf in START getrennt hat, bevor der Besitzer es merkte: schließt ihn ab und hebt seine
+    Nachricht auf. True: dieser Thread selbst wurde getrennt (caller beendet mit Exit 3)."""
     st = start_lesen()
     if not getrennt() or st.get("stop"):  # stop: er weiß es schon
         return False
-    thread = st.get("thread") or ICH
     text = adb("cat", APPDIR + "/anweisung 2>/dev/null")
+    if st.get("hintergrund"):  # Auge ohne Bildschirm-Besitzer: alle Hintergrund-Agenten wurden getrennt
+        war_ich = alle_hintergrund_trennen(text)
+        if war_ich:
+            adb("rm", "-f", APPDIR + "/anweisung")
+            getrennt_sagen(text)
+        return war_ich
+    thread = st.get("thread") or ICH
     ereignis("ende", thread, seit=st.get("lauf"), ergebnis="abgebrochen", satz="")
     START.unlink(missing_ok=True)
+    sperre(lambda s: s.update(besitzer=None) if s["besitzer"] and s["besitzer"]["thread"] == thread else None)
     if thread != ICH:
         sperre(lambda s: s["getrennt"].update({thread: {"zeit": time.time(), "nachricht": text}}))
         return False
@@ -432,59 +499,115 @@ def getrennt_sagen(text):
         print("Instruction from the user:", text, file=sys.stderr)
 
 
-def nehmen(zweck):
-    """Nimmt das Handy für diesen Thread, wartet höchstens AGENT_ADB_WAIT s. False: besetzt."""
+def nehmen(zweck="", frist_s=None, hinweis="Call `agent-adb wait` (Bash timeout 600000 ms) or ask the user."):
+    """Reserviert den Bildschirm exklusiv für diesen Thread, wartet höchstens frist_s (Standard AGENT_ADB_WAIT). False: besetzt."""
     global WARTETE
     ab = time.time()
-    bis, gemeldet = ab + int(os.environ.get("AGENT_ADB_WAIT", "540")), False
+    warte_s = int(os.environ.get("AGENT_ADB_WAIT", "540")) if frist_s is None else int(frist_s)
+    bis, gemeldet = ab + warte_s, False
     while True:
         def versuch(s):
             if fremd(s):
-                s["wartend"][ICH] = {"zweck": zweck, "pid": os.getpid(), "seit": s["wartend"].get(ICH, {}).get("seit", time.time())}
+                bg_alt = s["hintergrund"].get(ICH, {})
+                s["wartend"][ICH] = {"zweck": zweck or bg_alt.get("zweck", ""), "pid": os.getpid(),
+                                     "seit": s["wartend"].get(ICH, {}).get("seit", time.time())}
                 return
             s["wartend"].pop(ICH, None)
-            alt = s["besitzer"] if s["besitzer"] else {"seit": time.time()}
-            s["besitzer"] = {"thread": ICH, "pid": os.environ.get("CLAUDE_PID"), "zweck": zweck or alt.get("zweck", ""),
-                             "seit": alt["seit"], "zuletzt": time.time(), "geraet": D}
+            bg_alt = s["hintergrund"].pop(ICH, None) or {}
+            alt = s["besitzer"] if s["besitzer"] else bg_alt or {"seit": time.time()}
+            s["besitzer"] = {"thread": ICH, "pid": os.environ.get("CLAUDE_PID") or alt.get("pid"),
+                             "zweck": zweck or alt.get("zweck", ""), "seit": alt["seit"],
+                             "zuletzt": time.time(), "geraet": D, "name": alt.get("name") or programm(),
+                             "pakete": list(alt.get("pakete") or [])}
         s = sperre(versuch)
         b = fremd(s)
         if not b:
             WARTETE = time.time() - ab if gemeldet else 0
             return True
         if start_lesen().get("thread") == b["thread"] and getrennt():  # der Nutzer hat ihn getrennt: nicht auf sein `end` warten
-            sperre(lambda s: s.update(besitzer=None) if s["besitzer"] and s["besitzer"]["seit"] == b["seit"] else None)
+            abgeben()
             continue
         if time.time() >= bis:
             sperre(lambda s: s["wartend"].pop(ICH, None))
-            print("agent-adb: phone held by", wer_text(b), "- do not interfere with adb, ask the user.", file=sys.stderr)
+            print(f"agent-adb: screen held by {wer_text(b)} - do not interfere with adb. {hinweis}", file=sys.stderr)
             return False
         if not gemeldet:
-            print("agent-adb: phone held by", wer_text(b), "- waiting …", file=sys.stderr, flush=True)
+            print("agent-adb: screen held by", wer_text(b), "- waiting …", file=sys.stderr, flush=True)
             gemeldet = True
-        time.sleep(10)
+        time.sleep(min(5, max(0.5, bis - time.time())))
 
 
-def auffrischen(nehmen=True):
-    """Hält die eigene Sperre am Leben, nimmt ein freies Handy. False: ein anderer Thread hat es."""
+def hintergrund_nehmen(zweck):
+    """Trägt diesen Thread sofort in `hintergrund` ein (keine Warteschlange). Gibt (Stand, war_besitzer, eintrag) zurück."""
+    erg = {}
+
     def f(s):
-        if not s["besitzer"] and nehmen:
-            s["besitzer"] = {"thread": ICH, "pid": os.environ.get("CLAUDE_PID"), "zweck": "", "seit": time.time()}
+        war_b = bool(s["besitzer"] and s["besitzer"]["thread"] == ICH)
+        alt = s["besitzer"] if war_b else s["hintergrund"].get(ICH)
+        if war_b:
+            s["besitzer"] = None
+        jetzt = time.time()
+        eintrag = {"thread": ICH, "pid": os.environ.get("CLAUDE_PID"), "zweck": zweck or (alt or {}).get("zweck", ""),
+                   "seit": (alt or {}).get("seit", jetzt), "zuletzt": jetzt, "geraet": D, "name": programm(),
+                   "pakete": list((alt or {}).get("pakete") or [])}
+        s["hintergrund"][ICH] = eintrag
+        erg["war_b"] = war_b
+        erg["eintrag"] = eintrag
+
+    s = sperre(f)
+    return s, erg["war_b"], erg["eintrag"]
+
+
+def auge_zeigen(bg, neu=False, ansage=None, melden=True):
+    """Zeigt oder aktualisiert das graue Auge für die aktiven Hintergrund-Agenten (nur wenn kein Bildschirm-Besitzer läuft)."""
+    with open(PULS.with_name(PULS.name + ".lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        st = start_lesen()
+        braucht_neu = neu or not st.get("fid") or not st.get("liest") or st.get("stop") or app_getrennt()
+        info = auge_info(bg)
+        alle = sorted(bg.values(), key=lambda x: x.get("seit", 0))
+        fid = str(random.randrange(10**6)) if braucht_neu else st["fid"]
+        start_seit = int(alle[0]["seit"]) if alle else int(time.time())
+        START.write_text(json.dumps({
+            "fid": fid, "seit": start_seit, "liest": True, "was": info[1] if info else "",
+            "lauf": alle[0]["seit"] if alle else time.time(), "thread": alle[0]["thread"] if alle else ICH,
+            "hintergrund": True,
+        }))
+        if braucht_neu:
+            adb("rm", "-f", APPDIR + "/anweisung")
+            rand("liest", ansage=ansage, trennansage=stimme(T("Getrennt. Das Gerät ist wieder frei.", "Disconnected. The device is free again.")), info=info)
+            waechter_start(fid)
+            if melden:
+                t = alle[0]["seit"] if alle else time.time()
+                seit_text = time.strftime(T("Seit %H:%M.", "Since %H:%M."), time.localtime(t))
+                meldung(3, T("👁 Agent im Hintergrund", "👁 Agent in the background"),
+                        seit_text + T(" Du kannst das Gerät weiter benutzen. Bevor er auf den Bildschirm geht, zählt die Blase 5 s herunter.",
+                                      " You can keep using the device. Before it uses the screen, the bubble counts down 5 s."),
+                        [knopf(T("Ich brauch das Gerät", "I need the device"), fid + ":pause")], t)
+        else:
+            rand("liest", ansage=ansage, info=info)
+
+
+def auffrischen(nehmen_flag=True):
+    """Hält die eigene Sperre am Leben, nimmt ein freies Handy. False: ein anderer Thread hat den Bildschirm."""
+    def f(s):
+        if not s["besitzer"] and nehmen_flag:
+            alt = s["hintergrund"].pop(ICH, None) or {}
+            s["besitzer"] = {"thread": ICH, "pid": os.environ.get("CLAUDE_PID"), "zweck": alt.get("zweck", ""),
+                             "seit": alt.get("seit", time.time()), "zuletzt": time.time(), "geraet": D,
+                             "name": alt.get("name") or programm(), "pakete": list(alt.get("pakete") or [])}
         if s["besitzer"] and s["besitzer"]["thread"] == ICH:
             s["besitzer"]["zuletzt"] = time.time()
+        elif ICH in s["hintergrund"]:
+            s["hintergrund"][ICH]["zuletzt"] = time.time()
     b = fremd(sperre(f))
     if b:
-        print("agent-adb: phone held by", wer_text(b), "- call `agent-adb start` first.", file=sys.stderr)
+        print("agent-adb: screen held by", wer_text(b), "- call `agent-adb wait` or ask the user.", file=sys.stderr)
     return not b
 
 
-def ntfy(pfad, token, daten=None, methode=None):
-    req = urllib.request.Request(C["NTFY_BASE"] + pfad, data=daten, method=methode, headers={"Authorization": "Bearer " + token})
-    with urllib.request.urlopen(req, timeout=20) as r:
-        return r.read().decode()
-
-
 def meldung(prio, titel, text, knoepfe=(), uhr=None, halt=False):
-    """Meldung über die App, per ntfy nur ersatzweise oder mit AGENT_ADB_NTFY=1. knoepfe: knopf(…)-Paare,
+    """Meldung über die App. knoepfe: knopf(…)-Paare,
     uhr: Zeitanzeige in s, zählt seit uhr hoch. Herunterzählen kann die App auch, „14:56“ neben „Antworte bis 13:56“
     las sich aber wie eine Uhrzeit, deshalb steht die Frist nur im Text."""
     m = {"titel": titel, "text": text, "prio": prio, "knoepfe": list(knoepfe), **({"halt": True} if halt else {})}
@@ -492,32 +615,14 @@ def meldung(prio, titel, text, knoepfe=(), uhr=None, halt=False):
         m["uhr"] = int(uhr * 1000)
     # Ergebnis 1 setzt die App nur, wenn die Meldung sichtbar ist (Benachrichtigungen an, Kanal nicht stumm)
     app = "result=1" in adb("am", "broadcast", "-f", "0x20", "-n", "io.github.falkloewert.agentadb/.Meldung",
-                            "--es", "meldung", shlex.quote(json.dumps(m)), timeout=5)  # Handy weg: ntfy nicht lange aufhalten
-    # Jede ntfy-Meldung bekommt eine neue Sequenz-ID und die vorige wird weggeräumt. Mit einer festen ID
-    # wäre jede Meldung nur ein Update der alten, und Android spielt bei Updates keinen Ton (ONLY_ALERT_ONCE).
-    letzte = STAND.with_name(STAND.name + "-meldung")
-    try:
-        if NTFY and letzte.exists():
-            ntfy(f"/{C['TOPIC']}/{letzte.read_text().strip()}/clear", C["TOKEN_AGENT"], b"", "PUT")
-            letzte.unlink()
-    except OSError:
-        pass  # alte Meldung bleibt stehen, nicht schlimm
-    if app and (os.environ.get("AGENT_ADB_NTFY") or C.get("AGENT_ADB_NTFY", "0")) != "1":
-        return
-    if not NTFY:
-        if not app:
-            print("agent-adb: notification not visible (app missing or notifications off) and no ntfy configured", file=sys.stderr)
-        return
-    seq = "agent-%d" % time.time_ns()
-    d = {"topic": C["TOPIC"], "priority": prio, "title": titel, "message": text, "sequence_id": seq,
-         "actions": [{"action": "http", "label": l, "url": f"{C['NTFY_BASE']}/{C['TOPIC_ANTWORT']}", "method": "POST",
-                      "headers": {"Authorization": "Bearer " + C["TOKEN_ANTWORT"]}, "body": a, "clear": True} for l, a in knoepfe]}
-    try:
-        ntfy("", C["TOKEN_AGENT"], json.dumps(d).encode())
-        letzte.parent.mkdir(parents=True, exist_ok=True)
-        letzte.write_text(seq)
-    except OSError as e:
-        print("agent-adb: ntfy notification failed:", e, file=sys.stderr)
+                            "--es", "meldung", shlex.quote(json.dumps(m)), timeout=5)
+    if not app:
+        print("agent-adb: notification not visible (app missing or notifications off)", file=sys.stderr)
+
+
+def meldung_weg():  # laufende App-Meldung still entfernen (z. B. nach reinem Hintergrund-Lauf)
+    adb("am", "broadcast", "-f", "0x20", "-n", "io.github.falkloewert.agentadb/.Meldung",
+        "--es", "meldung", shlex.quote("{}"), timeout=5)
 
 
 def knopf(label, antwort):
@@ -525,30 +630,24 @@ def knopf(label, antwort):
 
 
 def seit():  # Beginn der Arbeit dieses Threads am Handy: (Zeit für die App-Uhr, Text „Seit 14:03.“)
-    b = sperre()["besitzer"]
-    t = b["seit"] if b and b["thread"] == ICH else time.time()
+    m = meine_info(sperre())
+    t = m["seit"] if m else time.time()
     return t, time.strftime(T("Seit %H:%M.", "Since %H:%M."), time.localtime(t))
 
 
-QUELLEN = {}  # letzte gelesene Antwort je Quelle: (Zeit, Antwort); ein Aussetzer behält den alten Stand
+LETZTE_APP_ANTWORT = None  # letzte gelesene Antwort aus der App: (Zeit, Antwort); ein Aussetzer behält den alten Stand
 
 
 def letzte_antwort(fid, seit):
-    """Jüngste Knopf-Antwort auf fid seit `seit`, aus der App (files/antwort) oder per ntfy, wer zuletzt getippt hat."""
+    """Jüngste Knopf-Antwort auf fid seit `seit` aus der App (files/antwort)."""
+    global LETZTE_APP_ANTWORT
     a = adb("stat -c %Y {0} 2>/dev/null && cat {0} && echo; echo ENDE".format(APPDIR + "/antwort")).split("\n")
     if a[-1:] == ["ENDE"]:  # sonst Handy weg: alter Stand gilt
-        QUELLEN["app"] = (int(a[0]), a[1]) if len(a) == 3 and a[0].isdigit() else None
-    if NTFY:
-        try:
-            zeilen = ntfy(f"/{C['TOPIC_ANTWORT']}/json?poll=1&since={seit}", C["TOKEN_AGENT"]).splitlines()
-            n = [(m["time"], m["message"]) for m in map(json.loads, zeilen) if m.get("event") == "message" and m.get("message", "").startswith(fid + ":")]
-            QUELLEN["ntfy"] = n[-1] if n else None
-        except (OSError, ValueError):
-            pass
+        LETZTE_APP_ANTWORT = (int(a[0]), a[1]) if len(a) == 3 and a[0].isdigit() else None
     # ponytail: vergleicht die Dateizeit des Handys mit der Uhr des Rechners (beide per NTP), nachbessern,
     # wenn App-Antworten verloren gehen
-    treffer = sorted(q for q in QUELLEN.values() if q and q[0] >= seit - 2 and q[1].startswith(fid + ":"))
-    return treffer[-1][1].split(":", 1)[1] if treffer else None
+    q = LETZTE_APP_ANTWORT
+    return q[1].split(":", 1)[1] if q and q[0] >= seit - 2 and q[1].startswith(fid + ":") else None
 
 
 def anweisung():  # Nachricht aus der Blase (mit Fortsetzen, Stoppen oder als Antwort), einmal ausgeben. stderr: stdout gehört dem adb-Befehl
@@ -563,10 +662,11 @@ def frage(text):
     fid = start_lesen().get("fid") or str(random.randrange(10**6))
     ab, bis, alt = int(time.time()), T0 + 510, None  # mit Nacharbeit unter dem Bash-Höchstwert von 600 s
     w = adb("dumpsys", "window").replace(" ", "")
-    # Laut, wenn die Blase nicht zu sehen ist: gesperrt, Handy weg (keine Antwort), ohne `start` keine Blase, oder die
-    # Einstellungen sind vorne (blenden fremde Overlays aus, HIDE_NON_SYSTEM_OVERLAY_WINDOWS)
-    zu = not w or "showing=true" in w or not start_lesen().get("fid") or "com.android.settings/" in adb(
-        "dumpsys activity activities | grep -m1 topResumedActivity")
+    # Laut, wenn die Blase nicht zu sehen ist: gesperrt, Handy weg (keine Antwort), ohne `start` keine Blase, oder
+    # Einstellungen / Systemdialoge sind vorne (blenden fremde Overlays aus, HIDE_NON_SYSTEM_OVERLAY_WINDOWS)
+    vorne = adb("dumpsys activity activities | grep -m1 topResumedActivity")
+    zu = not w or "showing=true" in w or not start_lesen().get("fid") or any(
+        p in vorne for p in ("com.android.settings/", "permissioncontroller/", "packageinstaller/", "com.android.systemui/"))
     rand("frage", T("Ich brauche dich. ", "I need you. ") + text, text)
     # Knopftexte kurz: Android kürzt bei drei Knöpfen nebeneinander, „Ich brauch das Gerät“ wurde zu „Ich brauch das…“
     # Entsperrt zeigt die Blase die Frage, die Meldung kommt dann still (Prio 3) nur als Rückfall in die Leiste;
@@ -713,6 +813,15 @@ def weiter(nur_lebt=False, warte=False, ansage=None, frist=None, nach_halt=False
                 time.sleep(0.5)  # schnell da, wenn der Nutzer „Weiter“ tippt
                 r = letzte_antwort(fid, s["seit"]) or r
             if r == "stop":
+                if s.get("hintergrund"):  # Auge im Hintergrund: alle Hintergrund-Agenten sauber trennen
+                    text = adb("cat", APPDIR + "/anweisung 2>/dev/null")
+                    alle_hintergrund_trennen(text)
+                    adb("rm", "-f", APPDIR + "/anweisung")
+                    print("agent-adb: the user stopped you (button, or the pause ran over 10 min). Call `agent-adb end` and "
+                          "ask in the chat; a message from the user follows if they typed one.", file=sys.stderr)
+                    if text:
+                        print("Instruction from the user:", text, file=sys.stderr)
+                    return 3
                 START.write_text(json.dumps({**s, "stop": True}))
                 print("agent-adb: the user stopped you (button, or the pause ran over 10 min). Call `agent-adb end` and "
                       "ask in the chat; a message from the user follows if they typed one.", file=sys.stderr)
@@ -850,7 +959,7 @@ def ablauf(a):
         return 2
     f, j = alle[a[0]]
     werte = dict(x.split("=", 1) for x in a[1:] if "=" in x)
-    if not START.exists():  # ohne Sitzung kein Rand und keine Fingerprüfung: ein Ablauf soll den Nutzer nicht überfahren
+    if not meine_info(sperre()):  # ohne Sitzung kein Rand und keine Fingerprüfung: ein Ablauf soll den Nutzer nicht überfahren
         print("agent-adb flow: call `agent-adb start` first.", file=sys.stderr)
         return 2
     try:  # erst alles prüfen: ein Fehler in Schritt 5 soll nicht nach Schritt 4 auffallen
@@ -892,7 +1001,9 @@ def main(a):
         return 7
     if a[:1] == ["wer"]:
         s = sperre()
-        print("holder:", wer_text(s["besitzer"]) + (" - disconnected by the user, phone free" if getrennt() else "") if s["besitzer"] else "nobody, phone free")
+        print("holder:", wer_text(s["besitzer"]) + (" - disconnected by the user, phone free" if s["besitzer"] and start_lesen().get("thread") == s["besitzer"]["thread"] and getrennt() else "") if s["besitzer"] else "nobody, screen free")
+        for t, h in sorted(s["hintergrund"].items(), key=lambda x: x[1].get("seit", 0)):
+            print("background:", wer_text({**h, "thread": t}))
         for t, w in s["wartend"].items():
             print("waiting:", wer_text({**w, "thread": t}))
         return 0
@@ -902,37 +1013,70 @@ def main(a):
         return 0 if a[0] == "ende" else 3
     if a[:1] == ["start"]:
         dateien(kennung(D, frisch=True))  # im WLAN kann eine Adresse inzwischen einem anderen Gerät gehören
-        if not nehmen(a[1] if len(a) > 1 else ""):
-            return 4
         if abgeben():
-            sperre(lambda s: s.update(besitzer=None) if fremd(s) is None else None)
             return 3
-    if a[:1] == ["frage"] and not start_lesen().get("fid"):  # ohne Sitzung könnte `wait` nach „Brauch Gerät“ nicht weiterwarten
-        print("agent-adb: call `agent-adb start` first.", file=sys.stderr)
-        return 2
-    if a[:1] in (["frage"], ["sag"]) and not auffrischen(nehmen=a[0] == "frage"):  # sag allein belegt nichts
-        return 4
-    if a[:1] == ["start"]:
-        # Leise: nur lesen stört den Nutzer nicht. Den Countdown holt die Hülle mit `uebernehme` beim ersten störenden Befehl
-        timeout_zurueck()  # zweiter Start nach `uebernehme`: der Nutzer darf wieder
-        fid = str(random.randrange(10**6))
-        lauf = (sperre()["besitzer"] or {}).get("seit", time.time())  # Kennung des Laufs im Verlauf (Beginn laut Sperre)
-        START.write_text(json.dumps({"fid": fid, "seit": int(time.time()), "liest": True, "was": a[1] if len(a) > 1 else "", "lauf": lauf, "thread": ICH}))
-        adb("rm", "-f", APPDIR + "/anweisung")  # alte Anweisung gilt nicht
-        ereignis("start", seit=lauf, zweck=a[1] if len(a) > 1 else "", name=programm(), wartete=int(WARTETE))
-        rand("liest", trennansage=stimme(T("Getrennt. Das Gerät ist wieder frei.", "Disconnected. The device is free again.")))
-        waechter_start(fid)  # nach `liest`: in files/zustand steht sonst noch das Ende des letzten Laufs
-        t, seit_text = seit()
-        meldung(3, T("👁 Agent im Hintergrund", "👁 Agent in the background"), seit_text + T(" Du kannst das Gerät weiter benutzen. Bevor er auf den Bildschirm geht, zählt die Blase 5 s herunter.",
-                                                                                   " You can keep using the device. Before it uses the screen, the bubble counts down 5 s."),
-                [knopf(T("Ich brauch das Gerät", "I need the device"), fid + ":pause")], t)
+        bildschirm = "--screen" in a[1:]
+        rest = [x for x in a[1:] if x != "--screen"]
+        zweck = rest[0] if rest else ""
+        if bildschirm:
+            if not nehmen(zweck):
+                return 4
+            timeout_zurueck()
+            fid = str(random.randrange(10**6))
+            lauf = (sperre()["besitzer"] or {}).get("seit", time.time())
+            START.write_text(json.dumps({"fid": fid, "seit": int(time.time()), "liest": True, "was": zweck, "lauf": lauf, "thread": ICH}))
+            adb("rm", "-f", APPDIR + "/anweisung")
+            ereignis("start", seit=lauf, zweck=zweck, name=programm(), wartete=int(WARTETE))
+            rand("liest", trennansage=stimme(T("Getrennt. Das Gerät ist wieder frei.", "Disconnected. The device is free again.")))
+            waechter_start(fid)
+            t, seit_text = seit()
+            meldung(3, T("👁 Agent im Hintergrund", "👁 Agent in the background"), seit_text + T(" Du kannst das Gerät weiter benutzen. Bevor er auf den Bildschirm geht, zählt die Blase 5 s herunter.",
+                                                                                       " You can keep using the device. Before it uses the screen, the bubble counts down 5 s."),
+                    [knopf(T("Ich brauch das Gerät", "I need the device"), fid + ":pause")], t)
+            verlauf_schicken()
+            return 0
+        # Standard: sofort im Hintergrund (keine Warteschlange). Bildschirm-Sperre erst beim ersten BEDIENT-Befehl (`uebernehme`).
+        s, war_b, eintrag = hintergrund_nehmen(zweck)
+        if war_b:
+            timeout_zurueck()
+        ereignis("start", seit=eintrag["seit"], zweck=zweck, name=programm(), wartete=0)
+        if s["besitzer"] is None:
+            auge_zeigen(s["hintergrund"], neu=war_b)
         verlauf_schicken()
         return 0
-    if a[:1] == ["uebernehme"]:
-        s = start_lesen()
-        if not s.get("fid"):
+    if a[:1] == ["frage"]:
+        m = meine_info(sperre())
+        if not m:
             print("agent-adb: call `agent-adb start` first.", file=sys.stderr)
             return 2
+        if not nehmen(m.get("zweck", "")):
+            return 4
+        st = start_lesen()
+        if not st.get("fid") or st.get("thread") != ICH or st.get("hintergrund") or app_getrennt():
+            fid = str(random.randrange(10**6))
+            START.write_text(json.dumps({"fid": fid, "seit": int(time.time()), "liest": True, "was": m.get("zweck", ""),
+                                         "lauf": m["seit"], "thread": ICH}))
+            waechter_start(fid)
+    if a[:1] == ["sag"] and not auffrischen(nehmen_flag=False):  # sag allein belegt nichts
+        return 4
+    if a[:1] == ["uebernehme"]:
+        m = meine_info(sperre())
+        if not m:
+            print("agent-adb: call `agent-adb start` first.", file=sys.stderr)
+            return 2
+        warte_s = int(os.environ.get("AGENT_ADB_SCREEN_WAIT", "90"))
+        if not nehmen(m.get("zweck", ""), frist_s=warte_s):
+            return 4
+        # Erst jetzt exklusiver Bildschirm-Besitzer: eigene fid, falls START noch fremd oder geteiltes Auge war
+        s_now = start_lesen()
+        braucht_fid = not s_now.get("fid") or s_now.get("thread") != ICH or s_now.get("hintergrund") or app_getrennt()
+        fid = str(random.randrange(10**6)) if braucht_fid else s_now["fid"]
+        was_text = m.get("zweck", "")
+        if braucht_fid:
+            START.write_text(json.dumps({"fid": fid, "seit": int(time.time()), "liest": True, "was": was_text, "lauf": m["seit"], "thread": ICH}))
+            adb("rm", "-f", APPDIR + "/anweisung")
+            rand("liest", trennansage=stimme(T("Getrennt. Das Gerät ist wieder frei.", "Disconnected. The device is free again.")))
+            waechter_start(fid)
         # Nur einmal sichern, sonst würde ein zweites Übernehmen die 30 min als Altwert merken.
         alt = adb("settings", "get", "system", "screen_off_timeout")
         if not STAND.exists() and alt.isdigit():  # Handy weg: nichts Falsches merken
@@ -943,14 +1087,16 @@ def main(a):
         if not entsperren_lassen(T0 + 90):  # läuft im adb-Aufruf des Agenten, dessen Bash-Timeout ist oft 120 s
             timeout_zurueck()
             return 5
-        s = {k: v for k, v in start_lesen().items() if k != "liest"}
-        START.write_text(json.dumps(s))
-        was = s["was"] + " – " if s.get("was") else ""
+        neu_start = {"fid": fid, "seit": int(time.time()), "was": was_text, "lauf": m["seit"], "thread": ICH}
+        if not braucht_fid and s_now.get("uebernommen"):
+            neu_start["uebernommen"] = True
+        START.write_text(json.dumps(neu_start))
+        was = was_text + " – " if was_text else ""
         t, seit_text = seit()
         # Titel kurz, sonst kürzt Android ihn neben der Uhr; „seit“ vorn, damit es zugeklappt sichtbar bleibt
         text = was + T("bitte nicht bedienen, bis „fertig“ kommt. Weißer Rand: kurz frei.", "please don't use the device until “done”. White edge: briefly free.")
         meldung(3, T("🤖 Agent arbeitet", "🤖 Agent is working"), seit_text + " " + text[:1].upper() + text[1:],
-                [knopf(T("Ich brauch das Gerät", "I need the device"), s["fid"] + ":pause")], t)
+                [knopf(T("Ich brauch das Gerät", "I need the device"), fid + ":pause")], t)
         r = weiter(ansage=T("Ich übernehme gleich das Gerät.", "I'm about to take over the device."), frist=T0 + 90)  # Blase getippt: wartet wie `weiter`
         t = STAND.read_text().strip() if STAND.exists() else ""
         if r == 0:
@@ -960,16 +1106,34 @@ def main(a):
         return r
     if a[:1] == ["liest"]:
         s = start_lesen()
-        if s.get("fid") and not s.get("liest") and not s.get("stop"):
+        if s.get("fid") and not s.get("liest") and not s.get("stop") and s.get("thread") == ICH:
             START.write_text(json.dumps({**s, "liest": True}))
             timeout_zurueck()
             rand("liest")
             meldung(3, T("👁 Agent im Hintergrund", "👁 Agent in the background"), seit()[1] + T(" Du kannst das Gerät wieder benutzen.", " You can use the device again."), pausenknopf(), seit()[0])
         return 0
     if a[:1] in (["weiter"], ["lebt"], ["warte"]):
-        b = fremd(sperre(lambda s: s["besitzer"].update(zuletzt=time.time()) if s["besitzer"] and s["besitzer"]["thread"] == ICH else None))
-        if b:  # nicht in die Sitzung eines anderen Agenten eingreifen
-            print("agent-adb: phone held by", wer_text(b), "- do not interfere with adb, ask the user.", file=sys.stderr)
+        def frische(s):
+            if s["besitzer"] and s["besitzer"]["thread"] == ICH:
+                s["besitzer"]["zuletzt"] = time.time()
+            elif ICH in s["hintergrund"]:
+                s["hintergrund"][ICH]["zuletzt"] = time.time()
+        s_now = sperre(frische)
+        b = fremd(s_now)
+        if b:
+            if a[0] == "warte":  # auf freien Bildschirm warten (nach Exit 4 bei Bildschirm-Befehl oder Paket-Konflikt)
+                m = meine_info(s_now)
+                if not nehmen((m or {}).get("zweck", "")):
+                    return 4
+                # Bildschirm ist jetzt für diesen Thread reserviert (noch im Auge, bis der nächste Bildschirm-Befehl kommt)
+                st = start_lesen()
+                if not st.get("fid") or st.get("thread") != ICH or st.get("hintergrund") or app_getrennt():
+                    fid = str(random.randrange(10**6))
+                    START.write_text(json.dumps({"fid": fid, "seit": int(time.time()), "liest": True,
+                                                 "was": (m or {}).get("zweck", ""), "lauf": (m or {}).get("seit", time.time()), "thread": ICH}))
+                    waechter_start(fid)
+                return 0
+            print("agent-adb: screen held by", wer_text(b), "- do not interfere with adb, ask the user.", file=sys.stderr)
             return 4
         return weiter(nur_lebt=a[0] == "lebt", warte=a[0] == "warte", nach_halt=os.environ.get("AGENT_ADB_NACH_HALT") == "1")
     if a[:1] == ["frage"] and len(a) > 1:
@@ -985,35 +1149,130 @@ def main(a):
         rand(None, a[1])
         return 0
     if a[:1] == ["ende"]:
-        # Erst nehmen, dann zurücksetzen, erst nach der Meldung freigeben: sonst greift ein Wartender dazwischen.
-        b = fremd(sperre(lambda s: s.update(besitzer=s["besitzer"] or {"thread": ICH, "pid": None, "zweck": "", "seit": time.time(), "zuletzt": time.time()})))
-        if b:
-            print("agent-adb: not my phone, held by", wer_text(b), "- nothing reset.", file=sys.stderr)
+        satz = a[1] if len(a) > 1 else ""
+        st = start_lesen()
+        if st.get("hintergrund") and not st.get("stop") and getrennt():
+            # Der Nutzer hat am Auge getrennt: alle Hintergrund-Agenten sauber abschließen
+            abgeben()
+            verlauf_schicken(frei=True)
+            for f in (STAND, PULS, START):
+                f.unlink(missing_ok=True)
+            adb("rm", "-f", APPDIR + "/waechter", APPDIR + "/timeout")
             return 0
+        info_ende = {}
+
+        def pruefen(s):
+            info_ende["war_b"] = bool(s["besitzer"] and s["besitzer"]["thread"] == ICH)
+            info_ende["war_bg"] = ICH in s["hintergrund"]
+            info_ende["ich"] = s["besitzer"] if info_ende["war_b"] else s["hintergrund"].get(ICH)
+            info_ende["fremd_b"] = s["besitzer"] if s["besitzer"] and s["besitzer"]["thread"] != ICH else None
+            info_ende["andere_bg"] = {t: h for t, h in s["hintergrund"].items() if t != ICH}
+            if not info_ende["war_b"] and not info_ende["war_bg"] and not info_ende["fremd_b"] and not info_ende["andere_bg"]:
+                # Kein Besitzer und kein Hintergrund aktiv: wie bisher aufräumen erlauben
+                info_ende["frei_aufraeumen"] = True
+            elif info_ende["war_bg"] and not info_ende["war_b"]:
+                # Nur Hintergrund: sofort austragen; Bildschirm-Besitzer bleibt unberührt
+                s["hintergrund"].pop(ICH, None)
+                info_ende["rest_bg"] = dict(s["hintergrund"])
+
+        sperre(pruefen)
+        if not info_ende.get("war_b") and not info_ende.get("war_bg") and not info_ende.get("frei_aufraeumen"):
+            fremde = info_ende["fremd_b"] or next(iter(info_ende["andere_bg"].values()))
+            print("agent-adb: not my phone, held by", wer_text(fremde), "- nothing reset.", file=sys.stderr)
+            return 0
+        st = start_lesen()
+        abgebrochen = os.environ.get("AGENT_ADB_ABGEBROCHEN") == "1" or (
+            (info_ende.get("war_b") or not info_ende.get("fremd_b"))
+            and (st.get("stop") or (st.get("fid") and letzte_antwort(st["fid"], st["seit"]) == "stop"))
+        )
+        if info_ende.get("war_bg") and not info_ende.get("war_b"):
+            # Reiner Hintergrund-Lauf endet
+            ereignis("ende", seit=info_ende["ich"]["seit"], ergebnis="abgebrochen" if abgebrochen else "fertig", satz=satz)
+            if info_ende["fremd_b"]:
+                # Bildschirm gehört einem anderen Thread: nichts am Rand/Timeout/START ändern
+                verlauf_schicken()
+                return 0
+            if info_ende.get("rest_bg"):
+                # Weitere Hintergrund-Agenten laufen noch: Auge behalten und aktualisieren
+                auge_zeigen(info_ende["rest_bg"], melden=False)
+                verlauf_schicken()
+                return 0
+            # Letzter Hintergrund-Agent fertig: sauber und still beenden (Gerät war die ganze Zeit frei)
+            zustand_handy = adb("cat", APPDIR + "/zustand 2>/dev/null")
+            verlauf_schicken(frei=True)
+            for f in (STAND, PULS, START):
+                f.unlink(missing_ok=True)
+            adb("rm", "-f", APPDIR + "/waechter", APPDIR + "/timeout")
+            if abgebrochen and zustand_handy == "getrennt":
+                pass
+            elif zustand_handy == "beendet":
+                pass
+            elif abgebrochen:
+                rand("aus")
+                if os.environ.get("AGENT_ADB_ABGEBROCHEN") == "1":
+                    meldung(3, T("🔌 Agent getrennt", "🔌 Agent disconnected"),
+                            T("Der Hintergrund-Agent wurde unterbrochen (Fehler oder Kontingent).",
+                              "The background agent was interrupted (error or quota)."))
+                else:
+                    meldung_weg()
+            else:
+                rand("aus")
+                meldung_weg()
+            subprocess.run(["find", str(Path.home() / ".cache/agent-adb-voice"), "-name", "*.wav", "-mtime", "+7", "-delete"], capture_output=True)
+            adb("find", APPDIR, "-name", "'*.wav'", "-mtime", "+7", "-delete")
+            subprocess.run(["find", str(LOGDIR), "-name", "befehle-*.log", "-mtime", "+92", "-delete"], capture_output=True)
+            return 0
+        # Bildschirm-Besitzer (oder freies Aufräumen) endet
+        zustand_handy = adb("cat", APPDIR + "/zustand 2>/dev/null")
+        nur_lesend = not st.get("fid") or bool(st.get("liest")) or zustand_handy in ("liest", "beendet")
         t = STAND.read_text().strip() if STAND.exists() else None  # None: nie übernommen, Timeout unverändert
         if t is not None:
             adb("settings", "put", "system", "screen_off_timeout", t if t.isdigit() else "30000")
-        st = start_lesen()  # vom Nutzer abgebrochen: nicht grün „fertig“, sonst sieht es aus, als liefe der Agent weiter
-        # AGENT_ADB_ABGEBROCHEN: der Hook beendet einen Turn, der mit einem Fehler endete (Kontingent, API)
-        abgebrochen = os.environ.get("AGENT_ADB_ABGEBROCHEN") == "1" or st.get("stop") or st.get("fid") and letzte_antwort(st["fid"], st["seit"]) == "stop"
-        if st.get("fid"):  # ohne `start` kein Lauf; „lauf“ sagt welcher, ein Lauf ohne passendes Ende bleibt „unbekannt“
-            ereignis("ende", seit=st.get("lauf"), ergebnis="abgebrochen" if abgebrochen else "fertig", satz=a[1] if len(a) > 1 else "")
-        verlauf_schicken(frei=True)  # vor Rand und Freigabe: sonst zeigt die App kurz „nicht abgemeldet“ bzw. überschreibt einen Nachfolger
+        if info_ende.get("ich") or st.get("fid"):
+            ereignis("ende", seit=(info_ende.get("ich") or {}).get("seit") or st.get("lauf"),
+                     ergebnis="abgebrochen" if abgebrochen else "fertig", satz=satz)
+        rest_bg = {}
+
+        def freigeben(s):
+            if s["besitzer"] and s["besitzer"]["thread"] == ICH:
+                s["besitzer"] = None
+            s["hintergrund"].pop(ICH, None)
+            rest_bg.update(s["hintergrund"])
+
         for f in (STAND, PULS, START):
             f.unlink(missing_ok=True)
-        adb("rm", "-f", APPDIR + "/waechter", APPDIR + "/timeout")  # beendet den Wächter
-        if abgebrochen and app_getrennt():
-            pass  # hat die App beim Trennen gesagt und gezeigt; jetzt, vielleicht Minuten später, käme es zu spät
-        elif abgebrochen:
-            rand("aus", T("Getrennt. Das Gerät ist wieder frei.", "Disconnected. The device is free again."))
-            meldung(4, T("🔌 Agent getrennt", "🔌 Agent disconnected"),
-                    T("Der Agent wurde unterbrochen (Fehler oder Kontingent). Gerät ist wieder frei.", "The agent was interrupted (error or quota). The device is free again.")
-                    if os.environ.get("AGENT_ADB_ABGEBROCHEN") == "1" else
-                    T("Du hast den Agenten getrennt. Das Gerät ist wieder frei.", "You disconnected the agent. The device is free again."))
+        adb("rm", "-f", APPDIR + "/timeout")
+        sperre(freigeben)
+        if rest_bg:
+            # Noch Hintergrund-Agenten aktiv: Auge bleibt für sie sichtbar; Ansage nur, wenn der Bildschirm wirklich belegt war
+            auge_zeigen(rest_bg, neu=True,
+                        ansage=None if (abgebrochen or nur_lesend) else T("Fertig. Das Gerät ist wieder frei.", "Done. The device is free again."),
+                        melden=not nur_lesend)
+            verlauf_schicken()
         else:
-            rand("fertig", T("Fertig. Das Gerät ist wieder frei.", "Done. The device is free again."))
-            meldung(4, T("✅ Agent fertig", "✅ Agent done"), T("Gerät ist wieder frei.", "The device is free again."))
-        sperre(lambda s: s.update(besitzer=None) if fremd(s) is None else None)
+            verlauf_schicken(frei=True)
+            adb("rm", "-f", APPDIR + "/waechter")
+            if abgebrochen and zustand_handy == "getrennt":
+                pass  # hat die App beim Trennen gesagt und gezeigt; jetzt, vielleicht Minuten später, käme es zu spät
+            elif zustand_handy == "beendet":
+                pass  # die App hat den Lauf nach 20 min selbst still beendet und gemeldet
+            elif nur_lesend:
+                rand("aus")
+                if abgebrochen and os.environ.get("AGENT_ADB_ABGEBROCHEN") == "1":
+                    meldung(3, T("🔌 Agent getrennt", "🔌 Agent disconnected"),
+                            T("Der Hintergrund-Agent wurde unterbrochen (Fehler oder Kontingent).",
+                              "The background agent was interrupted (error or quota)."))
+                else:
+                    meldung_weg()
+            elif abgebrochen:
+                rand("aus", T("Getrennt. Das Gerät ist wieder frei.", "Disconnected. The device is free again."))
+                meldung(4, T("🔌 Agent getrennt", "🔌 Agent disconnected"),
+                        T("Der Agent wurde unterbrochen (Fehler oder Kontingent). Gerät ist wieder frei.", "The agent was interrupted (error or quota). The device is free again.")
+                        if os.environ.get("AGENT_ADB_ABGEBROCHEN") == "1" else
+                        T("Du hast den Agenten getrennt. Das Gerät ist wieder frei.", "You disconnected the agent. The device is free again."))
+            else:
+                rand("fertig", T("Fertig. Das Gerät ist wieder frei.", "Done. The device is free again."))
+                meldung(4, T("✅ Agent fertig", "✅ Agent done"), T("Gerät ist wieder frei.", "The device is free again."))
         subprocess.run(["find", str(Path.home() / ".cache/agent-adb-voice"), "-name", "*.wav", "-mtime", "+7", "-delete"], capture_output=True)
         adb("find", APPDIR, "-name", "'*.wav'", "-mtime", "+7", "-delete")
         subprocess.run(["find", str(LOGDIR), "-name", "befehle-*.log", "-mtime", "+92", "-delete"], capture_output=True)

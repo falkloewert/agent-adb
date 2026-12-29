@@ -32,6 +32,8 @@ Once the phone shows as `device`: read the matching file in [control-phone/devic
 ```
 apk=$(mktemp -d)/agent-adb.apk
 curl -fLo "$apk" https://github.com/falkloewert/agent-adb/releases/latest/download/agent-adb.apk
+# Optional: verify signing certificate SHA-256 before installing (10:C5:0B:41:CC:9B:14:8E:69:BA:EC:1C:13:66:2E:A3:3B:24:B1:86:47:59:BE:AC:A5:71:91:AC:A3:8A:17:C5)
+keytool -printcert -jarfile "$apk" | grep -i SHA256
 adb install -r "$apk"
 ```
 

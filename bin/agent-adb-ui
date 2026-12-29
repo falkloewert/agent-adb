@@ -60,15 +60,52 @@ def direkt(cmd):  # (Exit, Ausgabe) am echten adb, ohne Hülle
 
 
 # Finger und Antwort der Blase (Berührung, „Ich brauch das Gerät“) als Prüfsumme: der Baum liest sie mit, die Geste danach läuft
-# direkt (spart einen Weg durch die Hülle, ~150 ms), aber nur, wenn sich seit dem Baum nichts geändert hat
+# direkt (spart einen Weg durch die Hülle, ~150 ms), aber nur, wenn sich seit dem Baum nichts geändert hat und keine
+# ungemeldete Berührung neuer als max(Finger-Cache, Startzeit) in files/finger liegt
 APP = f"/sdcard/Android/data/{PKG}/files"
 MARKE = f"$(cat {APP}/finger {APP}/antwort 2>/dev/null | md5sum | cut -c1-12)"
+
+
+def kennung(g):  # wie in agent-adb: Geräte-Kennung für ~/.cache/agent-adb-<k>-*
+    if m := re.fullmatch(r"adb-(.+)-[^-]+\._adb-tls-connect\._tcp\.?", g):
+        return m[1]
+    if ":" not in g:
+        return g
+    try:
+        alle = json.loads((Path.home() / ".cache/agent-adb-geraete.json").read_text())
+        if g in alle:
+            return alle[g]
+    except (OSError, ValueError):
+        pass
+    return g.split(":")[0]
+
+
+def finger_grenze_ms():  # max(Finger-Cache, Startzeit) in ms; 0 wenn keine Sitzung/kein Wert
+    basis = Path.home() / ".cache" / f"agent-adb-{kennung(G)}"
+    werte = []
+    try:
+        werte.append(float(basis.with_name(basis.name + "-finger").read_text().strip()))
+    except (OSError, ValueError):
+        pass
+    try:
+        s = json.loads(basis.with_name(basis.name + "-start").read_text())
+        if s.get("seit"):
+            werte.append(float(s["seit"]))
+    except (OSError, ValueError, TypeError):
+        pass
+    return int(max(werte) * 1000) if werte else 0
 
 
 def nach_marke(marke, cmd):  # (Exit, Ausgabe) von cmd, nur wenn der Nutzer seit dem Baum nichts angefasst hat, sonst Exit 6
     if not re.fullmatch(r"[0-9a-f]{12}", marke):
         sys.exit("agent-adb ui: no valid tree marker, read the tree again")
-    r, aus = direkt(f"if [ \"{MARKE}\" = {marke} ]; then {cmd}; else echo agent-adb-beruehrt; fi")
+    g_ms = finger_grenze_ms()
+    finger_ok = "true"
+    if g_ms > 0:
+        # Millisekunden-Vergleich in reinem POSIX-sh (ohne awk/bc): fängt Berührungen zwischen Hülle und Baum-Marke ab
+        finger_ok = (f"f=$(cat {APP}/finger 2>/dev/null); s=${{f%%.*}}; r=${{f#*.}}; [ \"$r\" = \"$f\" ] && r=000; "
+                     f"r=${{r}}000; r=${{r%\"${{r#???}}\"}}; case \"$f\" in ''|*[!0-9.]*) true;; *) [ \"${{s}}${{r}}\" -le {g_ms} ];; esac")
+    r, aus = direkt(f"if [ \"{MARKE}\" = {marke} ] && {{ {finger_ok}; }}; then {cmd}; else echo agent-adb-beruehrt; fi")
     if "agent-adb-beruehrt" in aus:
         print("agent-adb ui: the user touched the phone or the bubble after the tree was read. Nothing done (exit 6), "
               "check the screen first.", file=sys.stderr)
@@ -83,6 +120,33 @@ def broadcast(befehl, *extra):
 # Der Dienst gibt den Baum als Ergebnistext zurück (Broadcast completed: result=1, data="<?xml …"), ohne ihn uiautomator
 BAUM = (f"echo {MARKE}; r=$({broadcast('baum')}); case \"${{r%%, data=*}}\" in *result=0*|*result=3*) echo \"ersatz ${{r##*result=}}\"; uiautomator dump /data/local/tmp/agent-adb-ui.xml "
         ">/dev/null && cat /data/local/tmp/agent-adb-ui.xml; rm -f /data/local/tmp/agent-adb-ui.xml;; *) echo dienst; echo \"$r\";; esac")
+
+
+def parse_xml(xml):
+    if "</hierarchy>" not in xml:
+        return None, ""
+    xml = xml[xml.index("<?xml") if "<?xml" in xml else xml.index("<hierarchy"):xml.rindex("</hierarchy>") + 12]
+    try:  # Zeichen, die XML nicht erlaubt (U+FFFE aus App-Texten)
+        knoten = [dict(k.attrib) for k in ET.fromstring(re.sub("[\ufffe\uffff]", "\ufffd", xml)).iter("node") if k.get("package") != PKG]
+    except ET.ParseError:
+        return None, ""
+    for k in knoten:
+        x1, y1, x2, y2 = map(int, re.findall(r"-?\d+", k.get("bounds", "[0,0][0,0]")))
+        k["_b"] = (x1, y1, x2, y2)
+    return knoten, xml
+
+
+def uiautomator_ersatz():
+    """Einmaliger Rückfall auf uiautomator, wenn der Dienst ein Element nicht sieht (Android 14+ accessibilityDataSensitive
+    auf einzelnen Views, z. B. Berechtigungsdialog). Aktualisiert MARKE_JETZT mit."""
+    global MARKE_JETZT
+    _, aus = direkt(f"echo {MARKE}; uiautomator dump /data/local/tmp/agent-adb-ui.xml >/dev/null && "
+                    "cat /data/local/tmp/agent-adb-ui.xml; rm -f /data/local/tmp/agent-adb-ui.xml")
+    marke, _, xml = aus.partition("\n")
+    if re.fullmatch(r"[0-9a-f]{12}", marke):
+        MARKE_JETZT = marke
+    knoten, _ = parse_xml(xml)
+    return knoten or []
 
 
 def baum():
@@ -102,15 +166,10 @@ def baum():
         print("agent-adb ui: " + ("this screen hides its elements from the service (sensitive data)" if quelle.startswith("ersatz 3") else
               "accessibility service not active (`agent-adb ui on`)") + ", used uiautomator (slower).", file=sys.stderr)
         GESAGT = True
-    xml = xml[xml.index("<?xml") if "<?xml" in xml else xml.index("<hierarchy"):xml.rindex("</hierarchy>") + 12]
-    try:  # Zeichen, die XML nicht erlaubt (U+FFFE aus App-Texten)
-        knoten = [dict(k.attrib) for k in ET.fromstring(re.sub("[\ufffe\uffff]", "\ufffd", xml)).iter("node") if k.get("package") != PKG]
-    except ET.ParseError as e:
-        print("agent-adb ui: could not parse the screen:", e, file=sys.stderr)
+    knoten, xml = parse_xml(xml)
+    if knoten is None:
+        print("agent-adb ui: could not parse the screen", file=sys.stderr)
         sys.exit(1)
-    for k in knoten:
-        x1, y1, x2, y2 = map(int, re.findall(r"-?\d+", k.get("bounds", "[0,0][0,0]")))
-        k["_b"] = (x1, y1, x2, y2)
     return r, knoten, quelle == "dienst", xml
 
 
@@ -195,6 +254,12 @@ def tippen(sel, text):
     Der Text geht als Base64 durch die Shell und landet weder im Log der Hülle noch im Protokoll der App."""
     r, knoten, dienst = baum_bis(*([sel] if sel else []))
     k = finde(knoten, sel) if sel else None
+    if sel and not k and dienst:
+        ersatz = uiautomator_ersatz()
+        k = finde(ersatz, sel)
+        if k:
+            print("agent-adb ui: element hidden from accessibility service, found via uiautomator.", file=sys.stderr)
+            dienst = False
     if sel and not k:
         print(f"agent-adb ui: {sel} not found", file=sys.stderr)
         return 1
@@ -312,19 +377,29 @@ def main(a):
     if w == "wait" and rest:
         bis = time.time() + float(rest[1] if len(rest) > 1 else 10)
         while True:
-            r, knoten, _, _ = baum()
+            r, knoten, dienst, _ = baum()
             k = finde(knoten, rest[0])
             if k:
                 print(zeile(k))
                 return r
             nach_baum(r)  # berührt und noch nicht da: der Nutzer hat vielleicht woanders hin gewechselt, nicht weiter warten
             if time.time() > bis:
+                if dienst:
+                    k = finde(uiautomator_ersatz(), rest[0])
+                    if k:
+                        print("agent-adb ui: element hidden from accessibility service, found via uiautomator.", file=sys.stderr)
+                        print(zeile(k))
+                        return r
                 print(f"agent-adb ui: {rest[0]} not found", file=sys.stderr)
                 return 1
             time.sleep(0.3)
     if w in ("tap", "long") and rest:
         r, knoten, dienst = baum_bis(rest[0])
         k = finde(knoten, rest[0])
+        if not k and dienst:
+            k = finde(uiautomator_ersatz(), rest[0])
+            if k:
+                print("agent-adb ui: element hidden from accessibility service, found via uiautomator.", file=sys.stderr)
         if not k:
             print(f"agent-adb ui: {rest[0]} not found", file=sys.stderr)
             return 1
@@ -341,6 +416,17 @@ def main(a):
             nach = {"left": (2, von[1]), "right": (breite - 3, von[1]), "top": (von[0], 2), "bottom": (von[0], hoehe - 3)}.get(rest[1][5:]) if von else None
         else:
             nach = ziel(knoten, rest[1])
+        if (not von or not nach) and dienst:
+            ersatz = uiautomator_ersatz()
+            von = von or ziel(ersatz, rest[0])
+            if rest[1].startswith("edge=") and von and not nach:
+                breite = max((k["_b"][2] for k in ersatz), default=0)
+                hoehe = max((k["_b"][3] for k in ersatz), default=0)
+                nach = {"left": (2, von[1]), "right": (breite - 3, von[1]), "top": (von[0], 2), "bottom": (von[0], hoehe - 3)}.get(rest[1][5:])
+            elif not nach:
+                nach = ziel(ersatz, rest[1])
+            if von and nach:
+                print("agent-adb ui: element hidden from accessibility service, found via uiautomator.", file=sys.stderr)
         if not von or not nach:
             print(f"agent-adb ui: {rest[0] if not von else rest[1]} not found", file=sys.stderr)
             return 1

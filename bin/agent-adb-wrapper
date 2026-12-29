@@ -27,18 +27,21 @@ Nach `agent-adb start` liest der Agent nur (graue Blase mit Auge, der Nutzer dar
 Bildschirm (nur_lesen: alles außer BEDIENT, also Screenshot, tippen, App öffnen/schließen, Anzeige umstellen, interaktive Shell) laufen ohne Countdown,
 Lebenszeichen und Fingerprüfung. Der erste andere Befehl ruft `agent-adb uebernehme`
 (Countdown, dann wie oben). Nach Leerlauf schaltet ein lesender Befehl per `agent-adb liest` zurück aufs Auge.
-Hat ein anderer Thread das Handy, endet der adb-Befehl eines Agenten ohne eigene Sperre mit Exit 4, ohne zu laufen.
+Hat ein anderer Thread den Bildschirm, dürfen reine Hintergrund-Agenten (mit `agent-adb start`) trotzdem parallel lesen,
+Dateien schieben (`push`/`pull`) und fremde Apps installieren (`install -r`, solange sie weder die Overlay-App noch eine vom
+Bildschirm-Agenten genutzte/geöffnete App anfassen). Bildschirm-Befehle (BEDIENT) wechseln automatisch per `agent-adb uebernehme`
+auf die exklusive Bildschirm-Sperre (mit Warteschlange, sonst Exit 4).
 Ohne eigene Sperre am echten Handy endet ein Agent mit Bildschirm-Befehl (BEDIENT), install oder uninstall mit Exit 9,
-ohne zu laufen: erst `agent-adb start` (sonst steuert er ohne Rand und Blase). Lesen ohne Sperre läuft.
+ohne zu laufen: erst `agent-adb start` (sonst steuert er ohne Rand und Blase). Reines Lesen ohne Sperre läuft.
 Sonst, ohne Thread-Kennung (eigenes Terminal), am Emulator und für agent-adb selbst (AGENT_ADB_INTERN) reicht sie nur durch.
 Jeder Befehl landet ohne Argumente in ~/.local/state/agent-adb/befehle-<JJJJ-MM>.log (Zeit, Art, Teilbefehle, z. B.
 `input text`, nie der Text, Thread), Grundlage für die Pflege der nur_lesen-Liste und den Verlauf in der App (agent-adb
 schreibt dazu Lauf-Zeilen mit Art „lauf“); `agent-adb end` löscht Monate über 3.
 ponytail: das Log nennt unbekannte Befehle nur „?“ (Datenschutz geht vor), für die Auswertung der nur_lesen-Liste
 fehlen dadurch ihre Namen; BEKANNT erweitern, wenn „?“ oft vorkommt.
-ponytail: nur_lesen kennt nur die Wörter in BEDIENT, alles andere bleibt beim Auge (auch install -r einer offenen App);
+ponytail: nur_lesen kennt nur die Wörter in BEDIENT, alles andere bleibt beim Auge;
 erweitern, wenn ein Befehl den Nutzer beim Bedienen stört, ohne dass blau war."""
-import fcntl, json, os, re, shlex, shutil, subprocess, sys, time
+import fcntl, json, os, re, shlex, shutil, struct, subprocess, sys, time, zipfile
 from pathlib import Path
 os.umask(0o077)  # Sperre und Zustand nur für diesen Nutzer, wie in agent-adb
 
@@ -103,7 +106,9 @@ stand = Path.home() / ".cache" / f"agent-adb-{kennung(geraet) if geraet and not 
 puls = stand.with_name(stand.name + "-puls")
 gemeldet = stand.with_name(stand.name + "-finger")  # Berührung des Nutzers, die schon zu Exit 6 geführt hat (Zeit am Handy)
 D = "/sdcard/Android/data/io.github.falkloewert.agentadb/files"
-RAND = "io.github.falkloewert.agentadb/.RandDienst"
+APP_PKG = "io.github.falkloewert.agentadb"
+RAND = f"{APP_PKG}/.RandDienst"
+PAKET_SHELL = re.compile(r"\b(?:pm|cmd\s+package)\s+(?:install|install-existing|install-create|uninstall)\b")
 
 
 def start():
@@ -174,6 +179,123 @@ def nur_lesen():  # darf der Nutzer weiter bedienen (Agent braucht den Bildschir
     return bool(rest) and not BEDIENT.search(rest)  # ohne Befehl: interaktive Shell, alles möglich
 
 
+def paket_befehl():  # verändert Apps auf dem Gerät (install/uninstall, auch über shell pm / cmd package)
+    if befehl in ("install", "install-multiple", "uninstall"):
+        return True
+    if befehl in ("shell", "exec-out"):
+        return bool(PAKET_SHELL.search(" ".join(a[i + 1:])))
+    return False
+
+
+def apk_paket(pfad):
+    """Liest den Paketnamen direkt aus AndroidManifest.xml (binäres AXML) einer lokalen APK, ohne externe Tools. None bei Fehler."""
+    try:
+        with zipfile.ZipFile(pfad) as z:
+            d = z.read("AndroidManifest.xml")
+        if len(d) < 8 or struct.unpack_from("<H", d, 0)[0] != 0x0003:
+            return None
+        pos, strings = struct.unpack_from("<H", d, 2)[0], []
+        while pos + 8 <= len(d):
+            typ, hdr, size = struct.unpack_from("<HHI", d, pos)
+            if size < 8 or pos + size > len(d):
+                break
+            if typ == 0x0001 and not strings:  # RES_STRING_POOL_TYPE
+                count, _, flags, s_start, _ = struct.unpack_from("<IIIII", d, pos + 8)
+                utf8 = bool(flags & 0x100)
+                off_base, data_base = pos + hdr, pos + s_start
+                for k in range(count):
+                    so = data_base + struct.unpack_from("<I", d, off_base + k * 4)[0]
+                    if utf8:
+                        n = d[so]; so += 2 if (n & 0x80) else 1
+                        blen = d[so]; so += 1
+                        if blen & 0x80:
+                            blen = ((blen & 0x7F) << 8) | d[so]; so += 1
+                        strings.append(d[so:so + blen].decode("utf-8", "replace"))
+                    else:
+                        clen = struct.unpack_from("<H", d, so)[0]; so += 2
+                        if clen & 0x8000:
+                            clen = ((clen & 0x7FFF) << 16) | struct.unpack_from("<H", d, so)[0]; so += 2
+                        strings.append(d[so:so + clen * 2].decode("utf-16-le", "replace"))
+            elif typ == 0x0102:  # RES_XML_START_ELEMENT_TYPE
+                _, name_idx, attr_start, attr_size, attr_count = struct.unpack_from("<IIHHH", d, pos + hdr)
+                if 0 <= name_idx < len(strings) and strings[name_idx] == "manifest":
+                    a_off = pos + hdr + attr_start
+                    for k in range(attr_count):
+                        p = a_off + k * attr_size
+                        _, aname_idx, raw_idx = struct.unpack_from("<III", d, p)
+                        _, _, vtype, vdata = struct.unpack_from("<HBBI", d, p + 12)
+                        if 0 <= aname_idx < len(strings) and strings[aname_idx] == "package":
+                            idx = raw_idx if raw_idx != 0xFFFFFFFF else (vdata if vtype == 3 else -1)
+                            if 0 <= idx < len(strings):
+                                return strings[idx]
+                    return None
+            pos += size
+    except (OSError, KeyError, zipfile.BadZipFile, struct.error, IndexError, ValueError):
+        return None
+    return None
+
+
+def ziel_pakete():  # betroffene Paketnamen dieses Paket-Befehls; „?“ wenn nicht sicher bestimmbar (sicherer Rückfall)
+    rest = a[i + 1:]
+    if befehl in ("install", "install-multiple"):
+        dateien = [x for x in rest if not x.startswith("-") and (x.lower().endswith(".apk") or os.path.isfile(x))]
+        if not dateien:
+            return {"?"}
+        pkgs = set()
+        for f in dateien:
+            p = apk_paket(f)
+            pkgs.add(p if p else "?")
+        return pkgs
+    if befehl == "uninstall":
+        k = 0
+        pos_args = []
+        while k < len(rest):
+            if rest[k] in ("--user", "--versionCode") and k + 1 < len(rest):
+                k += 2
+            elif rest[k].startswith("-"):
+                k += 1
+            else:
+                pos_args.append(rest[k]); k += 1
+        if pos_args and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.]*", pos_args[-1]):
+            return {pos_args[-1]}
+        return {"?"}
+    # shell pm uninstall / cmd package uninstall (einfache Zeile); pm install liest vom Gerät -> „?“
+    zeile = " ".join(rest)
+    m = re.fullmatch(r"\s*(?:pm|cmd\s+package)\s+uninstall(?:\s+(?:-k|--user\s+\S+))*\s+([A-Za-z][A-Za-z0-9_.]+)\s*", zeile)
+    return {m[1]} if m else {"?"}
+
+
+def vordergrund_paket():  # Paketname der App im Vordergrund, None wenn nicht lesbar
+    try:
+        aus = subprocess.run([ADB, "-s", geraet, "shell",
+                              "dumpsys activity activities | grep -m1 topResumedActivity; dumpsys window | grep -m1 mCurrentFocus"],
+                             capture_output=True, text=True, timeout=15).stdout
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    m = re.search(r"([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)/", aus)
+    return m[1] if m else None
+
+
+def paket_konflikt(pkgs, fremd_b, andere_bg):
+    """Prüft, ob ein Paket-Befehl eine andere laufende Sitzung stören würde. None: frei, sonst Begründung (englisch)."""
+    if APP_PKG in pkgs and (fremd_b or andere_bg):
+        return "cannot install or uninstall the agent-adb overlay app while another session is active"
+    if not fremd_b:
+        return None
+    zweck = f"\"{fremd_b.get('zweck') or 'no purpose'}\" (session {fremd_b['thread']})"
+    if not pkgs or "?" in pkgs:
+        return f"cannot verify target package while screen is held by {zweck}"
+    belegt = pkgs & set(fremd_b.get("pakete") or ())
+    if belegt:
+        return f"package {', '.join(sorted(belegt))} is used by active screen session {zweck}"
+    vorne = vordergrund_paket()
+    if not vorne:
+        return f"foreground app unreadable while screen is held by {zweck}"
+    if vorne in pkgs:
+        return f"package {vorne} is open in the foreground of active screen session {zweck}"
+    return None
+
+
 # Befehle mit Unterbefehl, der mitgeloggt wird: nur aus dieser Liste, sonst könnte ein Wort aus getipptem Text landen
 # („input text Treffen (am montag)“: das Handy führt „am montag“ als Befehl aus)
 UNTER = {
@@ -231,7 +353,7 @@ def mitschreiben(art):  # nur Befehlsnamen: Argumente können getippten Text ode
         pass
 
 
-def halt(a):  # hat der Nutzer angehalten oder abgebrochen (Blase, Meldung)? Wie `agent-adb weiter`, aber ohne ntfy
+def halt(a):  # hat der Nutzer angehalten oder abgebrochen (Blase, Meldung)? Wie `agent-adb weiter`
     s = start()
     if a is None:
         print("agent-adb: pause state unreadable (phone gone?)", file=sys.stderr)
@@ -247,36 +369,41 @@ ICH = os.environ.get("T3CODE_THREAD_ID") or os.environ.get("CLAUDE_CODE_SESSION_
 VERFALL = 1200  # s ohne Aufruf, dann gilt die Sperre nicht mehr (wie in agent-adb; die App beendet den Lauf nach derselben Zeit)
 
 
-def still_seit(b):  # s seit dem letzten Lebenszeichen des Besitzers (agent-adb oder Hülle)
-    return time.time() - max(b.get("zuletzt") or 0, puls.stat().st_mtime if puls.exists() else 0)
-
-
-def meins():  # hat dieser Thread das Handy per `agent-adb start` (Startmeldung verschickt, Besitzer lebt, nicht verfallen)?
+def lebt(pid):
     try:
-        b = json.loads(stand.with_name(stand.name + "-sperre").read_text())["besitzer"]
-        if b["thread"] != ICH or not stand.with_name(stand.name + "-start").exists() or still_seit(b) > VERFALL:
-            return False
-        if b.get("pid"):
-            os.kill(int(b["pid"]), 0)
-        return True
+        if pid:
+            os.kill(int(pid), 0)
     except ProcessLookupError:
         return False
-    except (OSError, ValueError, KeyError, TypeError):
-        return False
+    except (PermissionError, TypeError, ValueError):
+        pass
+    return True
 
 
-def fremd():  # lebender Besitzer aus einem anderen Thread, gleiche Regeln wie agent-adb `sperre()` (PID lebt, unter 20 min still)
+def still_seit(b, mit_puls=True):  # s seit dem letzten Lebenszeichen
+    t = max(b.get("zuletzt") or 0, puls.stat().st_mtime if mit_puls and puls.exists() else 0)
+    return time.time() - t
+
+
+def sperre_stand():
+    """Liest die Sperre: (rolle, fremd_b, andere_bg). rolle ist 'besitzer', 'hintergrund' oder None."""
     try:
-        b = json.loads(stand.with_name(stand.name + "-sperre").read_text())["besitzer"]
-        if not b or b["thread"] == ICH or still_seit(b) > VERFALL:
-            return None
-        if b.get("pid"):
-            os.kill(int(b["pid"]), 0)
-        return b
-    except PermissionError:  # fremder Prozess lebt
-        return b
-    except (OSError, ValueError, KeyError, TypeError):  # ProcessLookupError: Besitzer tot
-        return None
+        d = json.loads(stand.with_name(stand.name + "-sperre").read_text())
+    except (OSError, ValueError):
+        return None, None, {}
+    b = d.get("besitzer")
+    if not isinstance(b, dict) or not lebt(b.get("pid")) or still_seit(b, mit_puls=True) > VERFALL:
+        b = None
+    bg = {}
+    for t, h in (d.get("hintergrund") or {}).items():
+        if isinstance(h, dict) and (not b or b.get("thread") != t) and lebt(h.get("pid")) and still_seit(h, mit_puls=False) <= VERFALL:
+            bg[t] = h
+    if b and b.get("thread") == ICH and stand.with_name(stand.name + "-start").exists():
+        return "besitzer", None, {t: h for t, h in bg.items() if t != ICH}
+    fremd_b = b if b and b.get("thread") != ICH else None
+    if ICH in bg:
+        return "hintergrund", fremd_b, {t: h for t, h in bg.items() if t != ICH}
+    return None, fremd_b, bg
 
 
 def nachricht_abholen():
@@ -300,28 +427,30 @@ def nachricht_abholen():
 
 ohne_geraet = os.environ.get("AGENT_ADB_INTERN") or not geraet or befehl in (
     "", "connect", "disconnect", "devices", "pair", "version", "kill-server", "start-server")
-# Ein Agent ohne Sperre, während ein anderer das Handy hat (z. B. seine Sperre ist nach 20 min Stille verfallen): nicht
-# dazwischengehen. Ohne Thread-Kennung (eigenes Terminal des Nutzers, andere Programme) bleibt es beim Durchreichen.
-n = None if ohne_geraet or ICH == "ohne-thread" or meins() else nachricht_abholen()
-if n is not None:
-    print("agent-adb: the user disconnected you from the phone, command NOT run (exit 3). Tell the user in the chat, do not call "
-          "`agent-adb start` again before they agree." + (f"\nInstruction from the user: {n}" if n else ""), file=sys.stderr)
-    sys.exit(3)
-b = None if ohne_geraet or ICH == "ohne-thread" or meins() else fremd()
-if b:
-    print(f"agent-adb: phone held by \"{b.get('zweck') or 'no purpose'}\" (session {b['thread']}), command NOT run (exit 4). "
-          "Call `agent-adb start \"<purpose>\"` (waits up to 9 min, Bash timeout 600000 ms), or ask the user.", file=sys.stderr)
-    sys.exit(4)
-# Ein Agent ohne `agent-adb start` am echten Handy: Bildschirm, Installieren und Deinstallieren nur mit Rand und Blase,
-# sonst steuert er unsichtbar. Lesen bleibt frei, der Emulator ebenso.
-if (not ohne_geraet and ICH != "ohne-thread" and not geraet.startswith("emulator-") and not meins()
-        and (not nur_lesen() or befehl in ("install", "install-multiple", "uninstall"))):
-    mitschreiben("ohne-start")
-    print("agent-adb: this command uses the phone (screen, app install) but this session has not called "
-          "`agent-adb start \"<purpose>\"` (or its run expired after 20 min without a phone command), command NOT run (exit 9). Load the skill `handy`, call `agent-adb start` "
-          "(Bash timeout 600000 ms), repeat the command, and `agent-adb end \"<result>\"` when done.", file=sys.stderr)
-    sys.exit(9)
-if ohne_geraet or not meins():
+if ohne_geraet or ICH == "ohne-thread":
+    os.execv(ADB, [ADB, *a])
+rolle, fremd_b, andere_bg = sperre_stand()
+if rolle is None:
+    n = nachricht_abholen()
+    if n is not None:
+        print("agent-adb: the user disconnected you from the phone, command NOT run (exit 3). Tell the user in the chat, do not call "
+              "`agent-adb start` again before they agree." + (f"\nInstruction from the user: {n}" if n else ""), file=sys.stderr)
+        sys.exit(3)
+lesend = nur_lesen()
+ist_paket = paket_befehl()
+# Ein Agent ohne `agent-adb start` am echten Handy: Bildschirm, Installieren und Deinstallieren nur mit Blase,
+# sonst steuert er unsichtbar. Reines Lesen/push/pull bleibt frei (auch wenn ein anderer Thread aktiv ist).
+if rolle is None:
+    if not geraet.startswith("emulator-") and (not lesend or ist_paket):
+        mitschreiben("ohne-start")
+        print("agent-adb: this command uses the phone (screen, app install) but this session has not called "
+              "`agent-adb start \"<purpose>\"` (or its run expired after 20 min without a phone command), command NOT run (exit 9). Load the skill `handy`, call `agent-adb start` "
+              "(Bash timeout 600000 ms), repeat the command, and `agent-adb end \"<result>\"` when done.", file=sys.stderr)
+        sys.exit(9)
+    if geraet.startswith("emulator-") and fremd_b and not lesend:
+        print(f"agent-adb: screen held by \"{fremd_b.get('zweck') or 'no purpose'}\" (session {fremd_b['thread']}), command NOT run (exit 4). "
+              "Call `agent-adb start \"<purpose>\"` or ask the user.", file=sys.stderr)
+        sys.exit(4)
     os.execv(ADB, [ADB, *a])
 
 
@@ -333,38 +462,43 @@ def verfallen():  # Lauf von der App beendet: eigene Sperre frei, Sitzung weg (B
             d = json.loads(sp.read_text())
             if (d.get("besitzer") or {}).get("thread") == ICH:
                 d["besitzer"] = None
-                tmp = sp.with_name(sp.name + ".tmp")
-                tmp.write_text(json.dumps(d, ensure_ascii=False))
-                os.replace(tmp, sp)
+            if isinstance(d.get("hintergrund"), dict):
+                d["hintergrund"].pop(ICH, None)
+            tmp = sp.with_name(sp.name + ".tmp")
+            tmp.write_text(json.dumps(d, ensure_ascii=False))
+            os.replace(tmp, sp)
     except (OSError, ValueError, TypeError, AttributeError):
         pass
     for f in (stand, puls, stand.with_name(stand.name + "-start")):
         f.unlink(missing_ok=True)
 
 
-def auffrischen():  # Sperre lebt, solange dieser Thread per adb arbeitet (sonst verfällt sie nach 20 min und ein Wartender übernimmt)
+def auffrischen(pakete=None):  # Sperre lebt, solange dieser Thread per adb arbeitet; merkt installierte Pakete
     sp = stand.with_name(stand.name + "-sperre")
     try:
-        if time.time() - sp.stat().st_mtime < 60:
-            return
         with open(sp.with_name(sp.name + ".lock"), "a") as l:  # dieselbe Sperrdatei und flock wie agent-adb `sperre()`
             fcntl.flock(l, fcntl.LOCK_EX)
             d = json.loads(sp.read_text())
-            if (d.get("besitzer") or {}).get("thread") == ICH:
-                d["besitzer"]["zuletzt"] = time.time()
-                tmp = sp.with_name(sp.name + ".tmp")
-                tmp.write_text(json.dumps(d, ensure_ascii=False))
-                os.replace(tmp, sp)
+            eintrag = d["besitzer"] if (d.get("besitzer") or {}).get("thread") == ICH else (d.get("hintergrund") or {}).get(ICH)
+            if not isinstance(eintrag, dict):
+                return
+            jetzt = time.time()
+            neu_pakete = [p for p in (pakete or ()) if p and p != "?" and p not in (eintrag.get("pakete") or ())]
+            if not neu_pakete and jetzt - (eintrag.get("zuletzt") or 0) < 30:
+                return
+            eintrag["zuletzt"] = jetzt
+            if neu_pakete:
+                eintrag["pakete"] = list(eintrag.get("pakete") or []) + neu_pakete
+            tmp = sp.with_name(sp.name + ".tmp")
+            tmp.write_text(json.dumps(d, ensure_ascii=False))
+            os.replace(tmp, sp)
     except (OSError, ValueError, TypeError, AttributeError):
         pass
 
 
-auffrischen()
-
-
 def app(*extras):  # Lebenszeichen und Zustand an die App; hängt adb, geht es ohne weiter
     try:
-        subprocess.run([ADB, "-s", geraet, "shell", "am", "start-foreground-service", "-n", "io.github.falkloewert.agentadb/.RandDienst", *extras],
+        subprocess.run([ADB, "-s", geraet, "shell", "am", "start-foreground-service", "-n", RAND, *extras],
                        capture_output=True, timeout=15)
     except subprocess.TimeoutExpired:
         pass
@@ -377,7 +511,111 @@ def ha(was, nach_halt=False):  # agent-adb aufrufen, bei Halt, Abbruch oder Sper
         sys.exit(r)
 
 
-lesend = nur_lesen()
+def ausfuehren_mit_install_lock(starten):
+    """Führt starten() aus; bei install/uninstall unter geräteweiter install.lock, damit parallele Installationen sich nicht stören."""
+    if not ist_paket:
+        return starten()
+    with open(stand.with_name(stand.name + "-install.lock"), "a") as ilock:
+        fcntl.flock(ilock, fcntl.LOCK_EX)
+        return starten()
+
+
+gerade_uebernommen = False
+if rolle == "hintergrund" and not lesend:
+    # Bildschirm-Befehl aus dem Hintergrund: außerhalb von puls.lock auf den exklusiven Bildschirm wechseln
+    ha("uebernehme")
+    rolle, fremd_b, andere_bg = sperre_stand()
+    gerade_uebernommen = True
+
+if ist_paket:
+    pkgs = ziel_pakete()
+    rolle, fremd_b, andere_bg = sperre_stand()
+    grund = paket_konflikt(pkgs, fremd_b, andere_bg)
+    if grund:
+        print(f"agent-adb: {grund}, command NOT run (exit 4). Call `agent-adb wait` (Bash timeout 600000 ms) or ask the user.",
+              file=sys.stderr)
+        sys.exit(4)
+    auffrischen(pakete=pkgs - {"?"})
+else:
+    auffrischen()
+
+# Hintergrund-Agent neben aktivem fremdem Bildschirm-Agenten: leise ausführen, ohne dessen Blase/Rand/START anzufassen
+if rolle == "hintergrund" and fremd_b is not None:
+    mitschreiben("lesen")
+
+    def _lauf_parallel():
+        p = subprocess.Popen([ADB, *a])
+        naechster = time.time() + 10
+        while True:
+            try:
+                return p.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                if time.time() >= naechster:
+                    naechster = time.time() + 10
+                    auffrischen()
+
+    sys.exit(ausfuehren_mit_install_lock(_lauf_parallel))
+
+# Hintergrund-Agent ohne Bildschirm-Besitzer (graues Auge, ein oder mehrere Agenten parallel)
+if rolle == "hintergrund":
+    with open(puls.with_name(puls.name + ".lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        w = lesen(f"cat {D}/antwort 2>/dev/null; echo; test -e {D}/anweisung && echo anweisung; z=$(cat {D}/zustand 2>/dev/null); "
+                  f"echo zustand $z; case \"$z\" in liest) (am start-foreground-service -n {RAND} --ez lebt true </dev/null >/dev/null 2>&1 &);; esac")
+        z = w[w.index("zustand") + 1:][:1] if w and "zustand" in w else []
+        if z == ["beendet"]:
+            verfallen()
+            print("agent-adb: the app ended this run after 20 min without any phone command (forgotten `end`, crash or long work "
+                  "elsewhere). Command NOT run (exit 9). Call `agent-adb start \"<purpose>\"` again (Bash timeout 600000 ms) and repeat it.",
+                  file=sys.stderr)
+            sys.exit(9)
+        h = halt(w)
+        if h == "halt":
+            ha("weiter", nach_halt=True)
+        elif h == "anweisung":
+            ha("lebt")
+    mitschreiben("lesen")
+    st_bg = start()
+    fid = st_bg.get("fid", "") if st_bg.get("hintergrund") else ""
+    pause = befehl in ("pull", "push", "install", "install-multiple", "uninstall")
+    HORCH = (f"while :; do a=; read -r a <{D}/antwort; case \"$a\" in {fid}:stop) echo stop; exit;; "
+             + (f"{fid}:pause) dumpsys power | grep -q mWakefulness=Awake && {{ echo pause; exit; }};; " if pause else "") + "esac; sleep 1; done 2>/dev/null")
+
+    def _lauf_auge():
+        p = subprocess.Popen([ADB, *a])
+        horcher, horch_ab, puls_ab, abbruch = None, 0, time.time() + 10, ""
+        while True:
+            try:
+                r = p.wait(timeout=0.3 if horcher else 1)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            if horcher and horcher.poll() is not None:
+                abbruch = horcher.stdout.read().strip()
+                horcher = None
+                if abbruch:
+                    p.terminate()
+                    r = p.wait()
+                    break
+            if not horcher and fid and time.time() - horch_ab > 5:
+                horch_ab = time.time()
+                horcher = subprocess.Popen([ADB, "-s", geraet, "shell", HORCH], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                           stderr=subprocess.DEVNULL, text=True)
+            if time.time() >= puls_ab:
+                puls_ab = time.time() + 10
+                auffrischen()
+                app("--ez", "lebt", "true")
+        if horcher:
+            horcher.kill()
+        return r, abbruch
+
+    r, abbruch = ausfuehren_mit_install_lock(_lauf_auge)
+    if abbruch:
+        ha("weiter", nach_halt=True)
+        print("agent-adb: the user paused you in the middle of this command, it was aborted and may have run partly (exit 6). They "
+              "resumed: check the screen, then repeat it.", file=sys.stderr)
+        sys.exit(6)
+    sys.exit(r)
 # Prüfbefehle laufen auch nach einer Berührung (der Agent soll ja nachsehen): Screenshot, uiautomator, Baum der Bedienungshilfe.
 # Nur, wenn kein anderer Teilbefehl den Bildschirm braucht: `screencap … && input tap …` läuft nach einer Berührung nicht
 PRUEF = re.compile(r"(\S*/)?(screencap|uiautomator\s+dump)(\s|$)|cmd\s+activity\s+broadcast\s+(-f\s+0x20\s+)?-n\s+\S+/\.Bedienung\s+--es\s+befehl\s+baum\s*$")
@@ -392,46 +630,49 @@ def pruefbefehl():
 beruehrt = False
 with open(puls.with_name(puls.name + ".lock"), "a") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)  # zwei Befehle gleichzeitig nach einer Pause: nur einer zählt herunter
-    liest = was_liest = start().get("liest")
-    try:
-        still = time.time() - puls.stat().st_mtime
-    except OSError:
-        still = 10
-    # Zustand der App vor dem Lebenszeichen lesen; das schickt nur „arbeitet“ (im Hintergrund; ohne </dev/null wartet adb shell darauf), aus Leerlauf holt der Countdown
-    w = lesen(f"cat {D}/antwort 2>/dev/null; echo; test -e {D}/anweisung && echo anweisung; {FINGER}; z=$(cat {D}/zustand 2>/dev/null); "
-              f"echo zustand $z; case \"$z\" in arbeitet|liest) (am start-foreground-service -n {RAND} --ez lebt true </dev/null >/dev/null 2>&1 &);; esac")
-    z = w[w.index("zustand") + 1:][:1] if w and "zustand" in w else []
-    if z == ["beendet"]:  # die App hat den Lauf nach 20 min ohne agent-adb beendet: Sperre und Sitzung aufgeben, neu starten
-        verfallen()
-        print("agent-adb: the app ended this run after 20 min without any phone command (forgotten `end`, crash or long work "
-              "elsewhere). Command NOT run (exit 9). Call `agent-adb start \"<purpose>\"` again (Bash timeout 600000 ms) and repeat it.",
-              file=sys.stderr)
-        sys.exit(9)
-    if z == ["liest"] and not liest:  # die App ist nach 3 min ohne Befehl still aufs Auge gegangen
-        st = start()
-        stand.with_name(stand.name + "-start").write_text(json.dumps({**st, "liest": True}))
-        liest = was_liest = True
-    # aus: Rand und Blase fehlen (App neu gestartet), der Countdown holt sie zurück. Ältere App: 18 statt 20 s, sie zählt ab Empfang
-    leer = z[0] in ("leerlauf", "haengt", "aus") if z else still >= 18
-    h, gezaehlt = halt(w), False  # gezaehlt: ein Countdown lief, Berührungen darin zählen auch
-    if liest and h == "halt":
-        ha("weiter", nach_halt=True)  # Der Nutzer hat die Blase getippt: auf „Weiter“ warten, dann zurück aufs Auge (Exit 4/3 sonst)
-        h = ""
-    if liest and not lesend:
-        ha("uebernehme")  # Countdown; tippt der Nutzer dabei die Blase, wartet es wie `weiter`
-        liest, gezaehlt = False, True
-    elif liest:
-        if h:
-            ha("lebt")  # gibt die Anweisung des Nutzers aus
-    elif leer and lesend and not h:  # Halt geht unten über `weiter`
-        ha("liest")  # nach Leerlauf nur Lesen: zurück aufs Auge, kein Countdown
-        liest = True
-    elif leer or still >= 10 or h:
-        if h == "halt":  # nach dem Halt sofort weiter, ohne 5 s Countdown
-            ha("weiter", nach_halt=True)
-        else:
-            ha("weiter" if leer else "lebt")
-        gezaehlt = leer or h == "halt"
+    if gerade_uebernommen:
+        liest, was_liest, gezaehlt, w = False, True, True, None
+    else:
+        liest = was_liest = start().get("liest")
+        try:
+            still = time.time() - puls.stat().st_mtime
+        except OSError:
+            still = 10
+        # Zustand der App vor dem Lebenszeichen lesen; das schickt nur „arbeitet“ (im Hintergrund; ohne </dev/null wartet adb shell darauf), aus Leerlauf holt der Countdown
+        w = lesen(f"cat {D}/antwort 2>/dev/null; echo; test -e {D}/anweisung && echo anweisung; {FINGER}; z=$(cat {D}/zustand 2>/dev/null); "
+                  f"echo zustand $z; case \"$z\" in arbeitet|liest) (am start-foreground-service -n {RAND} --ez lebt true </dev/null >/dev/null 2>&1 &);; esac")
+        z = w[w.index("zustand") + 1:][:1] if w and "zustand" in w else []
+        if z == ["beendet"]:  # die App hat den Lauf nach 20 min ohne agent-adb beendet: Sperre und Sitzung aufgeben, neu starten
+            verfallen()
+            print("agent-adb: the app ended this run after 20 min without any phone command (forgotten `end`, crash or long work "
+                  "elsewhere). Command NOT run (exit 9). Call `agent-adb start \"<purpose>\"` again (Bash timeout 600000 ms) and repeat it.",
+                  file=sys.stderr)
+            sys.exit(9)
+        if z == ["liest"] and not liest:  # die App ist nach 3 min ohne Befehl still aufs Auge gegangen
+            st = start()
+            stand.with_name(stand.name + "-start").write_text(json.dumps({**st, "liest": True}))
+            liest = was_liest = True
+        # aus: Rand und Blase fehlen (App neu gestartet), der Countdown holt sie zurück. Ältere App: 18 statt 20 s, sie zählt ab Empfang
+        leer = z[0] in ("leerlauf", "haengt", "aus") if z else still >= 18
+        h, gezaehlt = halt(w), False  # gezaehlt: ein Countdown lief, Berührungen darin zählen auch
+        if liest and h == "halt":
+            ha("weiter", nach_halt=True)  # Der Nutzer hat die Blase getippt: auf „Weiter“ warten, dann zurück aufs Auge (Exit 4/3 sonst)
+            h = ""
+        if liest and not lesend:
+            ha("uebernehme")  # Countdown; tippt der Nutzer dabei die Blase, wartet es wie `weiter`
+            liest, gezaehlt = False, True
+        elif liest:
+            if h:
+                ha("lebt")  # gibt die Anweisung des Nutzers aus
+        elif leer and lesend and not h:  # Halt geht unten über `weiter`
+            ha("liest")  # nach Leerlauf nur Lesen: zurück aufs Auge, kein Countdown
+            liest = True
+        elif leer or still >= 10 or h:
+            if h == "halt":  # nach dem Halt sofort weiter, ohne 5 s Countdown
+                ha("weiter", nach_halt=True)
+            else:
+                ha("weiter" if leer else "lebt")
+            gezaehlt = leer or h == "halt"
     mitschreiben("lesen" if lesend else "übernimmt" if was_liest else "stört")
     # Der Nutzer hat das Handy berührt (nicht die Blase): bis 5 s nach seinem letzten Tipp warten, dann Bildschirm prüfen lassen
     f, jetzt = finger(lesen(FINGER) if gezaehlt else w)  # nach dem Countdown neu lesen
@@ -485,31 +726,37 @@ fid = start().get("fid", "")
 pause = not lesend or befehl in ("pull", "push", "install", "install-multiple")
 HORCH = (f"while :; do a=; read -r a <{D}/antwort; case \"$a\" in {fid}:stop) echo stop; exit;; "
          + (f"{fid}:pause) dumpsys power | grep -q mWakefulness=Awake && {{ echo pause; exit; }};; " if pause else "") + "esac; sleep 1; done 2>/dev/null")
-p = subprocess.Popen([ADB, *a])
-horcher, horch_ab, puls_ab, abbruch = None, 0, time.time() + 10, ""
-while True:
-    try:
-        r = p.wait(timeout=0.3 if horcher else 1)
-        break
-    except subprocess.TimeoutExpired:
-        pass
-    if horcher and horcher.poll() is not None:
-        abbruch = horcher.stdout.read().strip()
-        horcher = None  # ohne Meldung zu Ende (Verbindung weg): unten neu
-        if abbruch:
-            p.terminate()
-            r = p.wait()
+def _lauf_besitzer():
+    p = subprocess.Popen([ADB, *a])
+    horcher, horch_ab, puls_ab, abbruch = None, 0, time.time() + 10, ""
+    while True:
+        try:
+            r = p.wait(timeout=0.3 if horcher else 1)
             break
-    if not horcher and fid and time.time() - horch_ab > 5:
-        horch_ab = time.time()
-        horcher = subprocess.Popen([ADB, "-s", geraet, "shell", HORCH], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                   stderr=subprocess.DEVNULL, text=True)
-    if time.time() >= puls_ab:  # langer Befehl (install, pull, logcat): Agent arbeitet noch
-        puls_ab = time.time() + 10
-        puls.touch()
-        app("--ez", "lebt", "true")  # beim Auge bleibt es grau, zählt nur für das Selbst-Ende der App nach 20 min
-if horcher:
-    horcher.kill()
+        except subprocess.TimeoutExpired:
+            pass
+        if horcher and horcher.poll() is not None:
+            abbruch = horcher.stdout.read().strip()
+            horcher = None  # ohne Meldung zu Ende (Verbindung weg): unten neu
+            if abbruch:
+                p.terminate()
+                r = p.wait()
+                break
+        if not horcher and fid and time.time() - horch_ab > 5:
+            horch_ab = time.time()
+            horcher = subprocess.Popen([ADB, "-s", geraet, "shell", HORCH], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                       stderr=subprocess.DEVNULL, text=True)
+        if time.time() >= puls_ab:  # langer Befehl (install, pull, logcat): Agent arbeitet noch
+            puls_ab = time.time() + 10
+            puls.touch()
+            auffrischen()
+            app("--ez", "lebt", "true")  # beim Auge bleibt es grau, zählt nur für das Selbst-Ende der App nach 20 min
+    if horcher:
+        horcher.kill()
+    return r, abbruch
+
+
+r, abbruch = ausfuehren_mit_install_lock(_lauf_besitzer)
 if abbruch:
     ha("weiter", nach_halt=True)  # getrennt: Exit 3 mit Nachricht. Pause: wartet auf „Weiter“, sonst Exit 4
     print("agent-adb: the user paused you in the middle of this command, it was aborted and may have run partly (exit 6). They "

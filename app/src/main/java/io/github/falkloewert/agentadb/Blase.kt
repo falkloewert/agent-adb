@@ -1,5 +1,7 @@
 package io.github.falkloewert.agentadb
 
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.ui.res.stringResource
 import android.app.Dialog
 import android.content.BroadcastReceiver
@@ -136,7 +138,7 @@ import kotlin.math.hypot
  *  Design, Farbschema, Erscheinungsbild und Größe aus den Einstellungen (Aussehen.kt), zeigt den Zustand (5…1 im Countdown,
  *  beim Arbeiten dreht sich der Keks bzw. läuft ein Bogen um den Kreis, „?“ bei einer Frage, violett im
  *  Halt, dazu leert sich die Kante mit der Restzeit). Loslassen nahe am Rand dockt an, über den Rand hinaus wird sie zur halben
- *  Pille (bei Frage und Halt kommt sie ganz heraus). Jeder Lauf beginnt als halbe Pille am nächsten Rand. Tippen heißt „Ich brauch das Gerät“: schreibt "<fid>:pause" nach files/antwort, wie der
+ *  Pille (bei Frage, Halt und den Countdown-Zahlen kommt sie ganz heraus), ihr Zeichen sitzt groß und halb auf dem Rand. Jeder Lauf beginnt als halbe Pille am nächsten Rand. Tippen heißt „Ich brauch das Gerät“: schreibt "<fid>:pause" nach files/antwort, wie der
  *  Knopf der Meldung, die adb-Hülle hält den Agenten beim nächsten Befehl an. Im Halt aufgeklappt: Nachricht
  *  (files/anweisung), Auswahl Fortsetzen/Stoppen und ein Knopf, der sie mit der Nachricht schickt (<fid>:weiter bzw.
  *  <fid>:stop), Einklappen (Halt bleibt, dazu die Meldung „Agent pausiert · noch n min“). Nach 10 min Halt stoppt die
@@ -196,7 +198,10 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
     private var gross by mutableStateOf(false) // Fenster bildschirmfüllend: aufgeklappt oder Zuklappen läuft noch
     private var anweisung by mutableStateOf("") // überlebt Einklappen durch Tippen daneben
     private var versteckt by mutableStateOf(0) // -1/1: als halbe Pille am linken/rechten Rand, 0 = ganz
-    private val halb get() = if (zustand == "frage" || halt) 0 else versteckt // Frage und Halt kommen ganz heraus
+    private var finger by mutableIntStateOf(0) // nach einer Berührung des Nutzers: -1 Tipp-Zeichen, 3…1, 0 = vorbei
+    private val tippt get() = finger != 0 && zustand.matches(Regex("arbeitet|gleich|leerlauf"))
+    // Frage, Halt und die Countdown-Zahlen kommen ganz heraus: halb wären sie nicht lesbar
+    private val halb get() = if (zustand == "frage" || zustand == "gleich" || tippt && finger > 0 || halt) 0 else versteckt
 
     // Aussehen (Einstellungen „einstellungen“, Aussehen.kt): ändert sich sofort, auch mitten im Lauf
     private val ein = c.getSharedPreferences("einstellungen", Context.MODE_PRIVATE)
@@ -286,6 +291,7 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
         PixelFormat.TRANSLUCENT,
     ).apply {
         gravity = Gravity.TOP or Gravity.START
+        ohneSystemgleiten()
     }
     private val view = Huelle(c)
     // Karte im eigenen bildschirmfüllenden Fenster: das der Blase bleibt klein und unbewegt, sonst spielt Android beim
@@ -474,6 +480,7 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
         anweisung = ""
         verborgen = false
         fingerSeit = 0L
+        finger = 0
         willSeit = 0L
         gleichSeit = 0L
         grund = null
@@ -581,6 +588,20 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
         p.y = y
     }
 
+    /** Nur der Ort (Ziehen, Magnet): Fenster und Unterlage nachführen, je Frame. */
+    private fun verschieben() {
+        fenster()
+        if (view.parent != null) try { wm.updateViewLayout(view, p) } catch (_: IllegalArgumentException) { }
+        unterlegen(neuDarf = false)
+    }
+
+    /** Android gleitet ein verschobenes Fenster sonst selbst an den neuen Ort: je Frame neu angesetzt ruckelte der Magnet, und die
+     *  halbe Pille flog an den Rand. Die Bewegung macht allein die App.
+     *  ponytail: erst ab Android 14 öffentlich, darunter gleitet das System weiter mit. */
+    private fun WindowManager.LayoutParams.ohneSystemgleiten() {
+        if (Build.VERSION.SDK_INT >= 34) setCanPlayMoveAnimation(false)
+    }
+
     /** Unschärfe-Unterlage fürs Glas an die Lage der Blase (siehe weich); neu angelegt kommt sie unter die Blase. */
     private fun unterlegen(neuDarf: Boolean = !gross) {
         lichtFolgt(design == "glas") // auch ohne Unschärfe (Milchglas)
@@ -589,7 +610,7 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
         val g = px(groesse)
         val b = bildschirm()
         val w = b.width()
-        val pille = Math.round(groesse * 0.6f * dp) // Breite der halben Pille, ihr Kreis steckt zum Teil im Rand
+        val pille = Math.round(groesse * Aussehen.HALB * dp) // Breite der halben Blase
         // Ganz: wie das System das Blasenfenster in den Bildschirm schiebt (es hat kein FLAG_LAYOUT_NO_LIMITS)
         val mitte = when (halb) { 1 -> w - pille + g / 2; -1 -> pille - g / 2; else -> p.x.coerceIn(0, maxOf(0, w - breite())) + px(RAND) + g / 2 }
         val oben = p.y.coerceIn(0, maxOf(0, b.height() - breite())) + px(RAND)
@@ -610,6 +631,7 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
         }
         val f = d.window!!
         f.attributes = f.attributes.apply {
+            ohneSystemgleiten()
             gravity = Gravity.TOP or Gravity.START; width = g; height = g; x = mitte - g / 2; y = oben
             // dieselben Koordinaten wie das Blasenfenster: der Dialog zählt sonst ab Oberkante Bildschirm statt Statusleiste
             fitInsetsTypes = p.fitInsetsTypes; fitInsetsSides = p.fitInsetsSides
@@ -643,7 +665,7 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
         andocken = ValueAnimator.ofInt(x, ziel).apply {
             duration = 220
             interpolator = DecelerateInterpolator()
-            addUpdateListener { x = it.animatedValue as Int; if (da) lage() }
+            addUpdateListener { x = it.animatedValue as Int; if (da) verschieben() }
             start()
         }
     }
@@ -814,7 +836,8 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
                     // Halbe Pille: gedacht steckt die Blase ein Stück im Rand, ein Viertel nach innen gezogen ist sie ganz. Im Halt
                     // oder bei einer Frage ist sie ganz sichtbar am Rand: dort beginnt das Ziehen ohne Totzone
                     val w = bildschirm().width()
-                    val g4 = if (halb != 0) px(groesse) / 4 else 0
+                    // Während eines Countdowns ist sie nur vorübergehend heraus: am Rand entlang ziehen lässt sie angedockt
+                    val g4 = if (versteckt != 0 && !halt && zustand != "frage") px(groesse) / 4 else 0
                     px0 = when (versteckt) { 1 -> w - breite() + g4; -1 -> -g4; else -> x }
                     startX = e.rawX; startY = e.rawY; py0 = y; zieht = false
                     langGeoeffnet = false
@@ -825,7 +848,7 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
                     val dx = e.rawX - startX
                     val dy = e.rawY - startY
                     if (agent || !zieht && hypot(dx, dy) < 10 * dp) return true
-                    if (!zieht && halb == 0) versteckt = 0 // im Halt ganz heraus: jedes Ziehen löst sie
+                    if (!zieht && (halt || zustand == "frage")) versteckt = 0 // Halt und Frage: ganz heraus, jedes Ziehen löst sie
                     if (!zieht) uhr.removeCallbacks(lang)
                     zieht = true
                     x = px0 + Math.round(dx)
@@ -844,9 +867,7 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
                         else -> versteckt
                     }
                     if (versteckt != vorher) RandDienst.log("blase ${if (versteckt == 0) "ganz" else "halb"} beim ziehen")
-                    fenster()
-                    if (view.parent != null) try { wm.updateViewLayout(view, p) } catch (_: IllegalArgumentException) { }
-                    unterlegen(neuDarf = false)
+                    verschieben()
                 }
                 MotionEvent.ACTION_CANCEL -> { gedrueckt = false; uhr.removeCallbacks(lang); if (zieht || magnet) { zieht = false; loslassen() } } // Systemgeste: nicht jenseits des Rands liegen lassen
                 MotionEvent.ACTION_UP -> {
@@ -954,7 +975,6 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
         }
         // Nach einer Berührung des Nutzers: 2 s Tipp-Zeichen (springt beim Weitertippen nicht hin und her), dann 3…1, 0 = vorbei.
         // Der Lauf steht so lange, bei 3…1 füllt sich die Kante einmal (wie im Countdown), jede neue Berührung fängt von vorn an
-        var finger by remember { mutableIntStateOf(0) }
         var fingerFuell by remember { mutableFloatStateOf(0f) }
         LaunchedEffect(fingerSeit) {
             while (fingerSeit > 0) {
@@ -989,10 +1009,22 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
                 wachsen += (ziel - wachsen) * 0.35f // geglättet, sonst zittert sie
             }
         }
-        val tippt = finger != 0 && zustand.matches(Regex("arbeitet|gleich|leerlauf"))
         val dreht = (zustand == "arbeitet" || zustand == "gleich") && design == "keks"
         val h = halb
+        LaunchedEffect(h) { if (da) lage() } // die Zahlen 3…1 holen sie ohne neuen Zustand heraus und wieder zurück
         val m = groesse / 56f // Zeichen wachsen mit der Blase
+        // 0 = ganz, -1/1 = halb links/rechts. Gefedert: beim Heraus- und Hineinziehen gleitet und wächst das Zeichen, die Pause
+        // dreht sich mit. Halb sitzt es wie die Blase mit der Mitte auf dem Bildschirmrand, eine Hälfte guckt hervor
+        val anteil = animateFloatAsState(h.toFloat(), spring(dampingRatio = 0.7f, stiffness = 300f), label = "halb")
+        val fest = tippt && finger > 0 || !tippt && zustand.matches(Regex("gleich|frage|halt")) // Zahlen, „?“ und ▶ kommen ganz heraus
+        val pause = !tippt && !fest && zustand != "liest"
+        val lage = if (fest) Modifier else Modifier.graphicsLayer {
+            val t = anteil.value
+            translationX = groesse.dp.toPx() * Aussehen.HALB / 2 * h // von der Mitte der halben Blase auf die Bildschirmkante
+            scaleX = 1f + 0.7f * abs(t)
+            scaleY = scaleX
+            if (pause) rotationZ = -90f * t // ungedreht bliebe am Rand nur ein Balken
+        }
         val beschreibung = stringResource(when (zustand) {
             "frage" -> R.string.status_question
             "halt" -> R.string.status_pause
@@ -1006,7 +1038,7 @@ class Blase(private val c: Context, private val melden: Consumer<String>) : Life
             .padding(start = if (h < 0) 0.dp else RAND.dp, end = if (h > 0) 0.dp else RAND.dp, top = RAND.dp, bottom = RAND.dp)) {
             // Nur der Körper wächst mit der Stimme, das Zeichen bleibt ruhig
             BlasenBild(
-                design, farbe, dunkel(hell), zustand == "liest", groesse.dp, zacken = zacken, halb = h,
+                design, farbe, dunkel(hell), zustand == "liest", groesse.dp, zacken = zacken, halb = h, lage = lage,
                 // Der Keks dreht sich beim Arbeiten, seine Kante zeigt nur den Timer im Halt; der Kreis zeigt alles am Bogen
                 // Glas: die Lichtpunkte der Kante wandern, der Countdown füllt sie, der Halt-Timer nimmt die Tönung zurück
                 lauf = { if (zustand == "arbeitet" && !tippt && (design == "kreis" || design == "glas")) lauf else null },

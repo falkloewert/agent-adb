@@ -148,6 +148,10 @@
     <string name="commands_none">Keine Befehle</string>
     <string name="commands_note">Nur Befehlsnamen, nie Eingaben.</string>
     <string name="open_chat">Im Chat öffnen</string>
+    <string name="ago_now">gerade eben</string>
+    <string name="ago_min">vor %1$d Min.</string>
+    <string name="ago_h">vor %1$d Std.</string>
+    <string name="ago_d">vor %1$d Tg.</string>
     <string name="dur_less">&lt; 1 Min.</string>
     <string name="dur_min">%1$d Min.</string>
     <string name="dur_h_only">%1$d Std.</string>

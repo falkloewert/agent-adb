@@ -17,9 +17,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *  Baum und Gesten laufen asynchron, damit der Hauptthread von Blase und Rand frei bleibt. */
 public class Bedienung extends BroadcastReceiver {
     private static final ExecutorService ARBEIT = Executors.newSingleThreadExecutor();
-    /** Binder-Puffer pro Prozess ist 1 MB (UTF-16 = 2 Byte/Zeichen): darüber lieber sauber auf uiautomator ausweichen
-     *  statt uncatchbare TransactionTooLargeException in ActivityThread. */
-    private static final int MAX_XML_ZEICHEN = 350_000;
+    private static final int MAX_XML_ZEICHEN = Bedienhilfe.MAX_XML_ZEICHEN;
 
     @Override
     public void onReceive(Context c, Intent i) {

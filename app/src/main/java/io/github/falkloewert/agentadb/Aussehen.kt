@@ -61,6 +61,7 @@ import kotlin.math.sin
 object Aussehen {
     const val GRAU = 0xFF9E9E9E.toInt()
     const val ZACKEN = 9
+    const val HALB = 0.5f // am Rand genau die halbe Blase, ihre Mitte liegt auf der Bildschirmkante
     private val ZUSTAENDE = listOf("arbeitet", "frage", "halt", "fertig", "leerlauf")
     private fun farben(vararg f: Long) = f.map { it.toInt() }
     /** Je Schema die Farben in der Reihenfolge von ZUSTAENDE (Werte aus dem Mock-up v2). */
@@ -150,15 +151,17 @@ private fun umriss(design: String, zacken: Int, halb: Int, s: Size, versatz: Flo
 /** Körper, Kante und Zeichen der Blase in einem Design. Hell: farbiger Körper, dunkles Zeichen; dunkel: dunkler Körper,
  *  Zeichen und Kante in der Zustandsfarbe. Auf der Kante leuchtet: lauf (Position eines umlaufenden Abschnitts 0…1, beim
  *  Arbeiten) und fuell (Anteil der Kante von oben im Uhrzeigersinn, Countdown füllt, Timer im Halt leert), null = nichts.
- *  Die Lambdas liest erst das Zeichnen: Animation zeichnet neu, ohne neu zu komponieren. halb: -1/1 halbe Pille links/rechts. */
+ *  Die Lambdas liest erst das Zeichnen: Animation zeichnet neu, ohne neu zu komponieren. halb: -1/1 halbe Pille links/rechts.
+ *  lage verschiebt, vergrößert und dreht das Zeichen als Ganzes (halbe Pille, samt Schatten beim Glas). */
 @Composable
 internal fun BlasenBild(
     design: String, farbe: Color, dunkel: Boolean, liest: Boolean, groesse: Dp, modifier: Modifier = Modifier,
     zacken: Int = Aussehen.ZACKEN, halb: Int = 0, lauf: () -> Float? = { null }, fuell: () -> Float? = { null },
     drehung: () -> Float = { 0f }, skala: () -> Float = { 1f }, milchig: Boolean = true, weich: Boolean = false,
-    rest: () -> Float = { 1f }, licht: () -> Float = { 0f }, gedrueckt: () -> Boolean = { false }, zeichen: @Composable (Color) -> Unit,
+    rest: () -> Float = { 1f }, licht: () -> Float = { 0f }, gedrueckt: () -> Boolean = { false }, lage: Modifier = Modifier,
+    zeichen: @Composable (Color) -> Unit,
 ) {
-    if (design == "glas") return GlasBild(farbe, liest, groesse, modifier, halb, milchig, weich, lauf, fuell, rest, licht, gedrueckt, zeichen)
+    if (design == "glas") return GlasBild(farbe, liest, groesse, modifier, halb, milchig, weich, lauf, fuell, rest, licht, gedrueckt, lage, zeichen)
     val grund = if (liest) Color(Aussehen.GRAU) else farbe
     val koerper = if (dunkel) DUNKEL else grund
     val tinte = if (dunkel) grund else tinte(grund)
@@ -168,7 +171,7 @@ internal fun BlasenBild(
     }
     val licht = if (dunkel) heller(grund, 0.1f) else if (grund.luminance() > 0.5f) tinte else Color.White
     val form = remember(design, zacken, halb) { GenericShape { s, _ -> addPath(umriss(design, zacken, halb, s)) } }
-    Box(modifier.size(if (halb != 0) groesse * 0.6f else groesse, groesse), contentAlignment = Alignment.Center) {
+    Box(modifier.size(if (halb != 0) groesse * Aussehen.HALB else groesse, groesse), contentAlignment = Alignment.Center) {
         Box(Modifier.fillMaxSize()
             .graphicsLayer { scaleX = skala(); scaleY = skala() }
             // Schatten außerhalb der drehenden, durchsichtigen Ebene: die schneidet sonst ab, was über ihren Rand ragt, und
@@ -210,7 +213,7 @@ internal fun BlasenBild(
                     }
                 }
             })
-        zeichen(tinte)
+        Box(lage) { zeichen(tinte) }
     }
 }
 
@@ -280,15 +283,15 @@ private val KEULEN = (0..36).map { k ->
  *  Innenkante oben, schwache unten, weicher Schatten nur außen. Gedrückt leuchtet es auf. Ohne Unschärfe (weich = false: vor
  *  Android 12, Akkusparmodus, App-Vorschau) mehr Weiß als Ersatz. Countdown füllt die Kante (fuell), der Halt-Timer nimmt die
  *  Tönung zurück (rest). Zeichen weiß, klar leicht durchsichtig, milchig voll mit mehr Schatten.
- *  Halbe Pille: der Teil des Kreises, der im Bild liegt (passt so zur Unterlage, die halb über den Rand ragt). */
+ *  Halbe Pille: der Teil des Kreises, der im Bild liegt (passt so zur Unterlage, die zur Hälfte über den Rand ragt). */
 @Composable
 private fun GlasBild(
     farbe: Color, liest: Boolean, groesse: Dp, modifier: Modifier, halb: Int, milchig: Boolean, weich: Boolean,
     lauf: () -> Float?, fuell: () -> Float?, rest: () -> Float, licht: () -> Float, gedrueckt: () -> Boolean,
-    zeichen: @Composable (Color) -> Unit,
+    lage: Modifier, zeichen: @Composable (Color) -> Unit,
 ) {
     val grund = if (liest) Color(Aussehen.GRAU) else farbe
-    Box(modifier.size(if (halb != 0) groesse * 0.6f else groesse, groesse).alpha(if (liest) 0.85f else 1f), contentAlignment = Alignment.Center) {
+    Box(modifier.size(if (halb != 0) groesse * Aussehen.HALB else groesse, groesse).alpha(if (liest) 0.85f else 1f), contentAlignment = Alignment.Center) {
         Box(Modifier.fillMaxSize().drawWithCache {
             val r = size.height / 2
             val m = Offset(when { halb > 0 -> r; halb < 0 -> size.width - r; else -> size.width / 2 }, r)
@@ -342,7 +345,7 @@ private fun GlasBild(
             }
         })
         // Milchig: weißes Zeichen mit weichem Schatten. Klar: das Zeichen ist selbst aus Glas, fast durchsichtig mit hellem Umriss
-        Box(contentAlignment = Alignment.Center) {
+        Box(lage, contentAlignment = Alignment.Center) {
             if (milchig) {
                 Box(Modifier.offset(0.dp, 1.dp).alpha(0.45f)) { zeichen(Color.Black) }
                 zeichen(WEISS)

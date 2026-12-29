@@ -26,6 +26,8 @@ import java.util.function.Consumer;
 public class Bedienhilfe extends AccessibilityService {
     static volatile Bedienhilfe da; // null: nicht freigegeben oder (noch) nicht verbunden
     static final int MAX_TIEFE = 80;
+    /** Binder-Puffer pro Prozess ist 1 MB (UTF-16 = 2 Byte/Zeichen): darüber abbrechen und auf uiautomator ausweichen. */
+    static final int MAX_XML_ZEICHEN = 350_000;
     /** BroadcastReceiver-ANR-Grenze liegt bei 10 s: Gesten sicher darunter begrenzen. */
     static final long MAX_GESTE_MS = 9_000;
     private static final String CLIP_LABEL = "agent-adb";
@@ -67,7 +69,7 @@ public class Bedienhilfe extends AccessibilityService {
     }
 
     private void knoten(StringBuilder s, AccessibilityNodeInfo k, int index, int tiefe) {
-        if (!k.isVisibleToUser() || tiefe >= MAX_TIEFE) return;
+        if (!k.isVisibleToUser() || tiefe >= MAX_TIEFE || s.length() > MAX_XML_ZEICHEN) return;
         Rect b = new Rect();
         k.getBoundsInScreen(b);
         s.append("<node index=\"").append(index).append('"');

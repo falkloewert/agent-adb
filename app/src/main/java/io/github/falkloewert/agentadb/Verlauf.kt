@@ -28,6 +28,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -39,6 +44,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -151,6 +157,14 @@ private fun dauer(c: Context, s: Long): String = when {
     else -> c.getString(R.string.dur_h, s / 3600, s % 3600 / 60)
 }
 
+/** „gerade eben“, „vor 5 Min.“, „vor 3 Std.“, „vor 2 Tg.“ */
+private fun her(c: Context, s: Long): String = when {
+    s < 60 -> c.getString(R.string.ago_now)
+    s < 3600 -> c.getString(R.string.ago_min, s / 60)
+    s < 86_400 -> c.getString(R.string.ago_h, s / 3600)
+    else -> c.getString(R.string.ago_d, s / 86_400)
+}
+
 /** Eine Zeile der Liste wie bei GitHub: Zeichen, Zweck als Titel (unterscheidet die Läufe), darunter Zustand · Zeit · Thread. */
 @Composable
 private fun LaufZeile(nr: Int, anzahl: Int, art: Art, zweck: String, titel: String, zeit: String, klick: (() -> Unit)?) {
@@ -182,6 +196,14 @@ internal fun VerlaufBereich(v: Verlauf?, aktiv: Boolean, alle: Boolean, alleZeig
     }
     Klein(stringResource(R.string.as_of, uhr(c, v.stand)), Modifier.fillMaxWidth().padding(start = 16.dp, bottom = 8.dp))
     val zeigen = if (alle) v.laeufe else v.laeufe.take(5)
+    // Uhr für „vor …“: läuft mit, solange der Bildschirm offen ist
+    var jetzt by remember { mutableLongStateOf(System.currentTimeMillis() / 1000) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            jetzt = System.currentTimeMillis() / 1000
+            delay(5000)
+        }
+    }
     val n = v.wartend.size + zeigen.size
     v.wartend.forEachIndexed { i, w ->
         val link = w.link?.takeIf { it.startsWith("https://") }
@@ -189,7 +211,7 @@ internal fun VerlaufBereich(v: Verlauf?, aktiv: Boolean, alle: Boolean, alleZeig
     }
     zeigen.forEachIndexed { i, l ->
         val art = l.art(aktiv)
-        val zeit = spanne(c, l, art) + if (art == Art.Laeuft) "" else " · " + dauer(c, maxOf(0L, l.bis - l.von))
+        val zeit = if (art == Art.Laeuft) spanne(c, l, art) else her(c, maxOf(0L, jetzt - l.bis))
         LaufZeile(v.wartend.size + i, n, art, l.zweck, l.titel, zeit) { oeffnen(l) }
     }
     if (v.laeufe.size > 5) TextButton({ alleZeigen(!alle) }) {

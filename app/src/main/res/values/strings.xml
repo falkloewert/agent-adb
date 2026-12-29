@@ -150,6 +150,10 @@
     <string name="commands_none">No commands</string>
     <string name="commands_note">Command names only, never what was typed.</string>
     <string name="open_chat">Open chat</string>
+    <string name="ago_now">just now</string>
+    <string name="ago_min">%1$d min ago</string>
+    <string name="ago_h">%1$d h ago</string>
+    <string name="ago_d">%1$d d ago</string>
     <string name="dur_less">&lt; 1 min</string>
     <string name="dur_min">%1$d min</string>
     <string name="dur_h_only">%1$d h</string>

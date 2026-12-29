@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Ab Android 14 (API 34) leert Bedienhilfe.baum() den Knotenspeicher selbst per clearCache(): keine
+     Accessibility-Ereignisse nötig, der Prozess wird im Hintergrund nicht ständig geweckt (Akku). -->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:description="@string/bedienhilfe_text"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagReportViewIds|flagIncludeNotImportantViews|flagRetrieveInteractiveWindows"
+    android:canRetrieveWindowContent="true"
+    android:canPerformGestures="true" />
